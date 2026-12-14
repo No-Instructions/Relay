@@ -16,10 +16,17 @@ import * as Y from "yjs";
 import type { SyncGate, MergeEffect, PositionedChange } from "./types";
 import type { OpCapture } from "./undo";
 import { MACHINE_EDIT_ORIGIN } from "./undo";
-import { snapshotFromDoc, snapshotsEqual, yjsDocsEqual } from "./state-vectors";
+import { snapshotFromDoc, snapshotsEqual, yjsDocsEqual } from "./snapshots";
 import { curryLog } from "../debug";
 
 const bridgeError = curryLog("[SyncBridge]", "error");
+
+/**
+ * Invariant handling the test harness tightens: a snapshot divergence after
+ * a queue flush is logged and repaired in production, and thrown under test
+ * so the suite fails at the point of divergence.
+ */
+export const syncBridgeInvariants = { throwOnDivergence: false };
 
 // =============================================================================
 // Host Interface
@@ -36,6 +43,7 @@ export interface SyncBridgeHost {
 	getRemoteDoc(): Y.Doc | null;
 	/** Whether a fork is active (gates outbound sync) */
 	hasFork(): boolean;
+	hasRetainedStash?(): boolean;
 	/** Emit an effect to subscribers */
 	emitEffect(effect: MergeEffect): void;
 	/** Emit state change notification (for pending counter display) */
@@ -48,6 +56,8 @@ export interface SyncBridgeHost {
 		expectedText: string;
 		captureMark: number;
 		registeredAt: number;
+		/** Whether the edit's ops wait for the publisher's copy before publishing. */
+		holds: boolean;
 	}>;
 	/** Find a pending machine edit matched by remoteText */
 	matchMachineEdit(remoteText: string): {
@@ -60,6 +70,8 @@ export interface SyncBridgeHost {
 	removeMachineEdit(entry: { captureMark: number }): void;
 	/** Compute positioned diff changes between two strings */
 	computeDiffChanges(from: string, to: string): PositionedChange[];
+	/** Apply positioned changes to the local doc's contents Y.Text */
+	applyChangesToLocalDoc(changes: PositionedChange[]): void;
 	/** GUID for logging */
 	readonly guid: string;
 	/** Current path for logging */
@@ -68,6 +80,8 @@ export interface SyncBridgeHost {
 	isSuppressLocalObserver(): boolean;
 	/** Set suppress local observer flag */
 	setSuppressLocalObserver(value: boolean): void;
+	/** True while the document may not publish. Every outbound path checks it. */
+	isReadMode(): boolean;
 }
 
 // =============================================================================
@@ -297,10 +311,23 @@ export class SyncBridge {
 	// =========================================================================
 
 	/**
-	 * Apply an outbound update (from localDoc) to remoteDoc.
-	 * This is the ONLY method that should apply local ops to remoteDoc.
+	 * Apply an outbound update (from localDoc) to remoteDoc. In read mode
+	 * the update is dropped and diagnosed.
 	 */
 	syncToRemote(update: Uint8Array): void {
+		if (this.host.isReadMode()) {
+			bridgeError(
+				`syncToRemote blocked in read mode (guid=${this.host.guid}, ` +
+				`path=${this.host.path}, updateBytes=${update.length})`,
+			);
+			this.host.emitEffect({
+				type: "DIAGNOSTIC",
+				code: "READ_MODE_OUTBOUND_BLOCKED",
+				message: "syncToRemote called while document access is read-only",
+				detail: { updateBytes: update.length },
+			});
+			return;
+		}
 		const remoteDoc = this.host.getRemoteDoc();
 		if (!remoteDoc) {
 			bridgeError("syncToRemote called but remoteDoc is null");
@@ -329,16 +356,16 @@ export class SyncBridge {
 	flush(): void {
 		this.flushInbound();
 		this.flushOutbound();
-		this.assertStateVectorConvergence();
+		this.assertHeadConvergence();
 	}
 
 	/**
 	 * Flush outbound queue: send buffered local updates to remoteDoc.
 	 *
 	 * When the update listener is active, partitions the queue: entries tagged
-	 * with a pending machine-edit mark are deferred (the remote hasn't matched
-	 * yet), everything else is merged and applied. notifySynced() is only called
-	 * when nothing is deferred -- machine-edit ops must stay cancellable.
+	 * with a held machine-edit mark are deferred (the publisher's copy hasn't
+	 * arrived yet), everything else is merged and applied. notifySynced() is
+	 * only called when nothing is deferred -- held ops must stay cancellable.
 	 *
 	 * Falls back to a full state diff when the listener isn't installed yet
 	 * (loading/idle phases).
@@ -354,6 +381,9 @@ export class SyncBridge {
 		const remoteDoc = this.host.getRemoteDoc();
 		if (!localDoc || !remoteDoc) return;
 
+		// Read mode publishes nothing.
+		if (this.host.isReadMode()) return;
+
 		if (this.host.hasFork()) {
 			this._syncGate.pendingOutbound++;
 			return;
@@ -367,15 +397,16 @@ export class SyncBridge {
 
 		// Queue path (active editing -- listener installed)
 		if (this._localDocUpdateHandler) {
-			const pendingMarks = new Set(
-				this.host.getPendingMachineEdits().map(e => e.captureMark),
+			const heldMarks = new Set(
+				this.host.getPendingMachineEdits()
+					.filter(e => e.holds)
+					.map(e => e.captureMark),
 			);
 			const toSend: Uint8Array[] = [];
 			const toDefer: OutboundEntry[] = [];
 
 			for (const entry of this._outboundQueue) {
-				if (entry.machineEditMark !== null
-					&& pendingMarks.has(entry.machineEditMark)) {
+				if (entry.machineEditMark !== null && heldMarks.has(entry.machineEditMark)) {
 					toDefer.push(entry);
 				} else {
 					toSend.push(entry.update);
@@ -386,8 +417,8 @@ export class SyncBridge {
 			if (toSend.length > 0) {
 				const merged = Y.mergeUpdates(toSend);
 				this.syncToRemote(merged);
-				// Only mark synced when nothing is deferred -- machine-edit
-				// entries must stay cancellable until matched/expired.
+				// Only mark synced when nothing is held -- held entries must
+				// stay cancellable until matched or expired.
 				if (toDefer.length === 0) {
 					this.host.getOpCapture()?.notifySynced();
 				}
@@ -457,7 +488,7 @@ export class SyncBridge {
 		const remoteDoc = this.host.getRemoteDoc();
 		if (!localDoc || !remoteDoc) return;
 
-		if (this.host.hasFork()) {
+		if (this.host.hasFork() && !this.host.hasRetainedStash?.()) {
 			this._syncGate.pendingInbound++;
 			return;
 		}
@@ -475,6 +506,7 @@ export class SyncBridge {
 		const match = this.host.matchMachineEdit(remoteText);
 		if (match) {
 			const opCapture = this.host.getOpCapture();
+
 			if (opCapture) {
 				const machineOps = opCapture.sinceByOrigin(
 					match.captureMark,
@@ -488,7 +520,8 @@ export class SyncBridge {
 					try {
 						// Cancel our machine edit ops: truly undo the CRDT ops
 						// so the document state is as if they never happened.
-						// Safe because we deferred sync -- no peer has seen these ops.
+						// Safe because the held insert was never published --
+						// no peer has seen these ops.
 						opCapture.cancel(machineOps);
 
 						// Apply remote CRDT update -- fills in the same edits cleanly
@@ -532,7 +565,7 @@ export class SyncBridge {
 					if (outbound.length > 0) {
 						this.syncToRemote(outbound);
 					}
-					this.assertStateVectorConvergence();
+					this.assertHeadConvergence();
 					return;
 				}
 			}
@@ -572,9 +605,9 @@ export class SyncBridge {
 	}
 
 	/**
-	 * Safety net: if localDoc and remoteDoc have divergent state vectors
-	 * with no pending machine edits to account for the difference, perform
-	 * a bidirectional full state diff to force convergence. This should
+	 * Safety net: if localDoc and remoteDoc have divergent snapshots with no
+	 * pending machine edits to account for the difference, perform a
+	 * bidirectional full state diff to force convergence. This should
 	 * never be needed -- if it fires, there is a bug that allowed ops to
 	 * enter one doc without being queued for the other.
 	 *
@@ -582,25 +615,28 @@ export class SyncBridge {
 	 * flushOutbound calls from flushInbound's machine-edit-match path).
 	 */
 	assertConvergence(): void {
-		this.assertStateVectorConvergence();
+		this.assertHeadConvergence();
 	}
 
-	private assertStateVectorConvergence(): void {
+	private assertHeadConvergence(): void {
 		const localDoc = this.host.getLocalDoc();
 		const remoteDoc = this.host.getRemoteDoc();
 		if (!localDoc || !remoteDoc) return;
 
-		// Machine edits intentionally defer outbound ops -- state vectors
-		// will diverge until the deferred entries are matched or expire.
+		// Machine edits intentionally defer outbound ops -- the heads will
+		// diverge until the deferred entries are matched or expire.
 		if (this.host.getPendingMachineEdits().length > 0) return;
 		if (this._outboundQueue.some(e => e.machineEditMark !== null)) return;
 
-		// Local-only mode gates all remote sync -- SV divergence is expected.
+		// Local-only mode gates all remote sync -- divergence is expected.
 		if (this._syncGate.localOnly) return;
 
-		// Fork gates outbound sync -- SV divergence is expected while it exists.
+		// Fork gates outbound sync -- divergence is expected while it exists.
 		if (this.host.hasFork()) return;
 
+		// Cancelled local operations may remain as deleted history. Readers
+		// receive server operations but never publish that retained history.
+		if (this.host.isReadMode() && localDoc.getText("contents").toString() === remoteDoc.getText("contents").toString()) return;
 		if (yjsDocsEqual(localDoc, remoteDoc)) return;
 
 		const localSV = Y.encodeStateVector(localDoc);
@@ -609,15 +645,23 @@ export class SyncBridge {
 		const remoteText = remoteDoc.getText("contents").toString();
 
 		const msg =
-			`[MergeHSM] state vector divergence after queue flush ` +
+			`[MergeHSM] snapshot divergence after queue flush ` +
 			`(guid=${this.host.guid}, path=${this.host.path}, ` +
-			`localSVLen=${localSV.length}, remoteSVLen=${remoteSV.length}, ` +
 			`localTextLen=${localText.length}, remoteTextLen=${remoteText.length}, ` +
 			`textMatch=${localText === remoteText})`;
 
 		bridgeError(msg);
-		if (process.env.NODE_ENV === 'test') {
+		if (syncBridgeInvariants.throwOnDivergence) {
 			throw new Error(msg);
+		}
+
+		// In read mode only the inbound direction is applied.
+		if (this.host.isReadMode()) {
+			const inbound = Y.encodeStateAsUpdate(remoteDoc, localSV);
+			if (inbound.length > 0) {
+				this.syncToLocal(inbound);
+			}
+			return;
 		}
 
 		// Bidirectional sync: apply each direction's missing ops

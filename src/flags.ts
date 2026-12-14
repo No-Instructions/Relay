@@ -1,17 +1,30 @@
 export interface FeatureFlags {
+	enableStreamingDownloads: boolean;
+	enableStreamingUploads: boolean;
+	enableAttachmentSizeLimit: boolean;
 	enableDocumentStatus: boolean;
 	enableNewLinkFormat: boolean;
 	enableDiffLinkStatus: boolean;
 	enableDeltaLogging: boolean;
+	enableNativeNetworking: boolean;
+	enableBackupNetworkProbe: boolean;
 	enableNetworkLogging: boolean;
 	enableVerifyUploads: boolean;
 	enableDiscordLogin: boolean;
 	enableDeviceManagement: boolean;
 	enableHSMRecording: boolean;
 	enableHSMResourceContracts: boolean;
-	enableDraftMode: boolean;
 	enableResourceMeter: boolean;
 	enableFolderIdbMigration: boolean;
+	enableMetadataHealthNotice: boolean;
+	enableNoteStateInspector: boolean;
+	enableSavingFlagPolyfill: boolean;
+	enableFrontmatterDuplicateRecovery: boolean;
+	enableSingleUserHistory: boolean;
+	enableStreamerMode: boolean;
+	enableCanvasPresence: boolean;
+	enableReaderRole: boolean;
+	enableRelayReaderRole: boolean;
 }
 
 export type FeatureFlagCategory = "labs" | "debugging" | "danger";
@@ -21,6 +34,7 @@ export interface FeatureFlagSchemaEntry {
 	category: FeatureFlagCategory;
 	title: string;
 	description: string;
+	requiresReload?: boolean;
 }
 
 /**
@@ -43,6 +57,18 @@ export interface FeatureFlagSchemaEntry {
 export const FeatureFlagSchema: {
 	[K in keyof FeatureFlags]: FeatureFlagSchemaEntry;
 } = {
+	enableStreamingDownloads: {
+		default: true, category: "labs", title: "Stream attachment downloads",
+		description: "Download and verify attachments in bounded chunks.",
+	},
+	enableStreamingUploads: {
+		default: true, category: "labs", title: "Stream large desktop uploads",
+		description: "Stream desktop attachments larger than 20 MB without loading the whole file into memory.",
+	},
+	enableAttachmentSizeLimit: {
+		default: true, category: "labs", title: "Limit attachments on this device",
+		description: "Skip attachments above this device's size limit when planning sync.",
+	},
 	enableDocumentStatus: {
 		default: false,
 		category: "debugging",
@@ -92,6 +118,19 @@ export const FeatureFlagSchema: {
 		description:
 			"Log Yjs deltas, diff operations, byte mismatches, and merge payload details.",
 	},
+	enableNativeNetworking: {
+		default: false,
+		category: "labs",
+		title: "Native networking",
+		description: "Use Node's HTTP stack for Relay requests on desktop. Responses are uncompressed. May not work with system proxies or private certificates. Has no effect on mobile.",
+	},
+	enableBackupNetworkProbe: {
+		default: true,
+		category: "debugging",
+		title: "Probe failed status requests",
+		description: "Send a browser request to the status endpoint after the selected transport fails, so server access logs can identify failures.",
+		requiresReload: false,
+	},
 	enableNetworkLogging: {
 		default: false,
 		category: "debugging",
@@ -120,19 +159,77 @@ export const FeatureFlagSchema: {
 		description:
 			"Assert MergeHSM resource expectations declared on the machine states.",
 	},
-	enableDraftMode: {
-		default: false,
-		category: "labs",
-		title: "Draft mode",
-		description:
-			"Use the editor action as a publish pause/resume control so local edits can stay unpublished.",
-	},
 	enableFolderIdbMigration: {
 		default: false,
 		category: "danger",
 		title: "Migrate folder IndexedDB",
 		description:
 			"Copy folder-level IndexedDB stores into the app-scoped folder database on next open.",
+	},
+	enableMetadataHealthNotice: {
+		default: true,
+		category: "debugging",
+		title: "Metadata database health notice",
+		description:
+			"Show a sidebar notice when Obsidian's metadata database cannot be queried.",
+	},
+	enableNoteStateInspector: {
+		default: false,
+		category: "debugging",
+		title: "Note state inspector",
+		description:
+			"Show a sidebar panel with live merge state for the active note: HSM state path, in-flight disk writes, and store consistency checks.",
+	},
+	enableSavingFlagPolyfill: {
+		default: true,
+		category: "labs",
+		title: "Keep the file saving flag accurate",
+		description:
+			"Count overlapping writes per file so Obsidian's saving flag clears when the last write finishes; stands down on versions without the remember/restore bookkeeping.",
+	},
+	enableFrontmatterDuplicateRecovery: {
+		default: false,
+		category: "danger",
+		title: "Repair duplicate frontmatter keys",
+		description:
+			"Rewrite duplicate top-level YAML keys using last-wins recovery instead of leaving invalid frontmatter for manual repair.",
+	},
+	enableSingleUserHistory: {
+		default: true,
+		category: "labs",
+		title: "Limit undo to edits made here",
+		description:
+			"Keep synchronization-origin changes out of each editor's undo history, so undo only reverts edits made in that editor.",
+	},
+	enableStreamerMode: {
+		default: false,
+		category: "labs",
+		title: "Streamer mode",
+		description:
+			"Show only chosen display names and uploaded avatars; hide account names, profile pictures, and email addresses.",
+		requiresReload: false,
+	},
+	enableCanvasPresence: {
+		default: true,
+		category: "labs",
+		title: "Canvas presence",
+		description:
+			"Show collaborators' cursors, viewports, selections, and connections being drawn on shared canvases.",
+		requiresReload: false,
+	},
+	enableReaderRole: {
+		default: true,
+		category: "labs",
+		title: "Reader role",
+		description:
+			"Offer the Reader role when sharing folders and inviting users. Readers receive live updates without publishing changes.",
+	},
+	enableRelayReaderRole: {
+		default: false,
+		category: "danger",
+		title: "Relay Reader role",
+		description:
+			"Offer the Reader role for relay membership. Requires relay Reader support on the server.",
 	},
 };
 

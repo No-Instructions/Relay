@@ -4,53 +4,83 @@ import {
 	YSweetProvider,
 	type ConnectionState,
 	type ConnectionIntent,
+	type CloseEventLike,
+	type PermissionDeniedEvent,
 } from "./client/provider";
 export type { ConnectionState, ConnectionIntent };
 import { User } from "./User";
 import { HasLogging } from "./debug";
 import { LoginManager } from "./LoginManager";
 import { LiveTokenStore } from "./LiveTokenStore";
-import type { ClientToken } from "./client/types";
+import { capabilitiesOf, type Capabilities, type ClientToken } from "./client/types";
 import { S3RN, type S3RNType } from "./S3RN";
 import { encodeClientToken } from "./client/types";
 import type { TimeProvider } from "./TimeProvider";
+import { Awareness } from "y-protocols/awareness";
+
+declare const GIT_TAG: string;
 
 export interface Subscription {
 	on: () => void;
 	off: () => void;
 }
 
+export interface HasProviderOptions {
+	/**
+	 * Start with no local awareness state. File models enable it only while an
+	 * attached view holds their lock; provider sessions used for background
+	 * synchronization therefore never announce a viewer.
+	 */
+	awarenessRequiresLock?: boolean;
+}
+
+function localAwarenessState(user: User | undefined): Record<string, unknown> {
+	if (!user) {
+		return {};
+	}
+	return {
+		user: {
+			name: user.name,
+			id: user.id,
+			color: user.color.color,
+			colorLight: user.color.light,
+		},
+	};
+}
+
 function makeProvider(
 	clientToken: ClientToken,
+	capabilities: Capabilities,
 	ydoc: Y.Doc,
 	user: User | undefined,
 	timeProvider: TimeProvider,
+	awarenessActive: boolean,
 ): YSweetProvider {
 	const params = {
 		token: clientToken.token,
+		v: GIT_TAG,
 	};
+	// Configure the initial state before YSweetProvider subscribes to awareness
+	// updates. A sync-only provider then starts absent without buffering a
+	// synthetic leave message for its first connection.
+	const awareness = new Awareness(ydoc);
+	awareness.setLocalState(
+		awarenessActive ? localAwarenessState(user) : null,
+	);
 	const provider = new YSweetProvider(
 		clientToken.url,
 		clientToken.docId,
 		ydoc,
 		{
 			connect: false,
+			awareness,
 			params: params,
 			disableBc: true,
-			maxConnectionErrors: 3,
-			readOnly: clientToken.authorization === "read-only",
+			capabilities,
 			timeProvider,
 		},
 	);
 
-	if (user) {
-		provider.awareness.setLocalStateField("user", {
-			name: user.name,
-			id: user.id,
-			color: user.color.color,
-			colorLight: user.color.light,
-		});
-	}
 	return provider;
 }
 
@@ -65,7 +95,7 @@ type ConnectionCloseDetails = {
 	wasClean: boolean | null;
 };
 
-function connectionCloseDetails(event: CloseEvent): ConnectionCloseDetails {
+function connectionCloseDetails(event: CloseEventLike): ConnectionCloseDetails {
 	return {
 		code: typeof event.code === "number" ? event.code : null,
 		reason: typeof event.reason === "string" ? event.reason : "",
@@ -74,6 +104,11 @@ function connectionCloseDetails(event: CloseEvent): ConnectionCloseDetails {
 }
 
 type Listener = (state: ConnectionState) => void;
+
+/** The token a host holds before any has been fetched: it grants nothing it would refuse. */
+function noToken(): ClientToken {
+	return { token: "", url: "", docId: "-", expiryTime: 0 } as ClientToken;
+}
 
 export class HasProvider extends HasLogging {
 	_provider: YSweetProvider | null = null;
@@ -85,13 +120,21 @@ export class HasProvider extends HasLogging {
 		| ((state: ConnectionState) => void)
 		| null = null;
 	private _providerSyncAbortHandlers = new Set<(reason: Error) => void>();
+	private _providerConnectedAbortHandlers = new Set<(reason: Error) => void>();
 	// Track whether the current provider connection has completed sync.
-	// This must reset on disconnect so reconnect flows do not treat a
-	// stale connection as ready.
+	// Mirrors the provider's "synced" event through a persistent
+	// subscription (attached in ensureRemoteDoc), so it stays correct
+	// even when no onceProviderSynced() waiter is active at the moment
+	// the handshake completes. Resets on disconnect so reconnect flows
+	// do not treat a stale connection as ready.
 	_providerSynced: boolean = false;
 	private _offConnectionError: (() => void) | null = null;
 	private _offConnectionClose: (() => void) | null = null;
 	private _offState: (() => void) | null = null;
+	private _offSynced: (() => void) | null = null;
+	private _offPermissionDenied: (() => void) | null = null;
+	private _offLoginManager: (() => void) | null = null;
+	private _awarenessActive: boolean;
 	listeners: Map<unknown, Listener>;
 	timeProvider!: TimeProvider;
 
@@ -100,15 +143,30 @@ export class HasProvider extends HasLogging {
 		private _s3rn: S3RNType,
 		public tokenStore: LiveTokenStore,
 		public loginManager: LoginManager,
+		options: HasProviderOptions = {},
 	) {
 		super();
 		this.listeners = new Map<unknown, Listener>();
 		this.loginManager = loginManager;
+		this._awarenessActive = !options.awarenessRequiresLock;
+		this._offLoginManager =
+			this.loginManager.on?.(() => {
+				this.refreshLocalAwareness();
+			}) ?? null;
 
 		this.tokenStore = tokenStore;
 		this.clientToken =
-			this.tokenStore.getTokenSync(S3RN.encode(this.s3rn)) ||
-			({ token: "", url: "", docId: "-", expiryTime: 0 } as ClientToken);
+			this.tokenStore.getTokenSync(S3RN.encode(this.s3rn)) || noToken();
+	}
+
+	/**
+	 * Forget the token this host last held, when it can no longer describe
+	 * the member's access: a role change reached a host that is not
+	 * connected, so no fresh token is coming until it connects. Until then
+	 * the role policy answers for it alone.
+	 */
+	dropStaleToken(): void {
+		this.clientToken = noToken();
 	}
 
 	/**
@@ -151,9 +209,11 @@ export class HasProvider extends HasLogging {
 
 		this._provider = makeProvider(
 			this.clientToken,
+			this.providerCapabilities(this.clientToken),
 			this._ydoc,
 			user,
 			this.timeProvider,
+			this._awarenessActive,
 		);
 		this._provider.beforeReconnect = async () => {
 			const clientToken = await this.getProviderToken();
@@ -182,7 +242,10 @@ export class HasProvider extends HasLogging {
 		const stateSub = this.providerStateSubscription(
 			(state: ConnectionState) => {
 				if (state.status !== "connected") {
-					this._providerSynced = false;
+					if (this._providerSynced) {
+						this._providerSynced = false;
+						this.handleProviderDesynced();
+					}
 				}
 				this.notifyListeners();
 			},
@@ -190,7 +253,88 @@ export class HasProvider extends HasLogging {
 		stateSub.on();
 		this._offState = stateSub.off;
 
+		const syncedSub = this.providerSyncedSubscription((synced: boolean) => {
+			if (this._providerSynced === synced) {
+				return;
+			}
+			this._providerSynced = synced;
+			if (synced) {
+				this.handleProviderSynced();
+			} else {
+				this.handleProviderDesynced();
+			}
+			this.notifyListeners();
+		});
+		syncedSub.on();
+		this._offSynced = syncedSub.off;
+
+		const permissionDeniedSub = this.providerPermissionDeniedSubscription(
+			() => this.handlePermissionDenied(),
+		);
+		permissionDeniedSub.on();
+		this._offPermissionDenied = permissionDeniedSub.off;
+
 		return this._ydoc;
+	}
+
+	/**
+	 * Assert or withdraw this provider's local presence. The enabled state is
+	 * retained across provider recreation so a locked file rejoins if its
+	 * remote document is rebuilt.
+	 */
+	protected setAwarenessActive(active: boolean): void {
+		if (this._awarenessActive === active) {
+			return;
+		}
+		this._awarenessActive = active;
+		const awareness = this._provider?.awareness;
+		if (!awareness) {
+			return;
+		}
+		try {
+			awareness.setLocalState(
+				active ? localAwarenessState(this.loginManager?.user) : null,
+			);
+		} catch (error) {
+			// Awareness subscribers run synchronously inside setLocalState. A
+			// throwing subscriber must not abort the caller's lock transition:
+			// presence is cosmetic, lock bookkeeping is not. The local state
+			// map is already updated when subscribers run, but a throw here
+			// can also suppress the provider's own broadcast of this
+			// transition; the next connection handshake conveys the current
+			// state.
+			this.warn("awareness state change failed", error);
+		}
+	}
+
+	private refreshLocalAwareness(): void {
+		if (!this._awarenessActive) return;
+		const awareness = this._provider?.awareness;
+		if (!awareness) return;
+		try {
+			awareness.setLocalState(localAwarenessState(this.loginManager?.user));
+		} catch (error) {
+			this.warn("awareness profile refresh failed", error);
+		}
+	}
+
+	/**
+	 * Called on every false→true transition of the sync handshake.
+	 * Subclasses latch durable state here — SharedFolder persists the
+	 * server-sync marker so `ready` becomes a one-way gate.
+	 */
+	protected handleProviderSynced(): void {}
+
+	/**
+	 * Called on every true→false transition of the sync handshake
+	 * (disconnect or provider-reported desync). Subclasses use this to
+	 * track connect/disconnect cycles.
+	 */
+	protected handleProviderDesynced(): void {}
+
+	/** The server refused a write, so the held token is stale: force a token refresh. */
+	protected handlePermissionDenied(): void {
+		this.tokenStore.forceRefresh(S3RN.encode(this.s3rn));
 	}
 
 	/**
@@ -198,8 +342,12 @@ export class HasProvider extends HasLogging {
 	 * The document can be re-created later via ensureRemoteDoc().
 	 */
 	destroyRemoteDoc(): void {
+		this.clearDeferredDisconnect();
 		this.abortProviderSyncWaiters(
 			new Error("Provider was destroyed before sync completed"),
+		);
+		this.abortProviderConnectedWaiters(
+			new Error("Provider was destroyed before connection completed"),
 		);
 		if (this._offConnectionError) {
 			this._offConnectionError();
@@ -212,6 +360,14 @@ export class HasProvider extends HasLogging {
 		if (this._offState) {
 			this._offState();
 			this._offState = null;
+		}
+		if (this._offSynced) {
+			this._offSynced();
+			this._offSynced = null;
+		}
+		if (this._offPermissionDenied) {
+			this._offPermissionDenied();
+			this._offPermissionDenied = null;
 		}
 		if (this._provider) {
 			this._provider.destroy();
@@ -229,6 +385,13 @@ export class HasProvider extends HasLogging {
 	}
 
 	public set s3rn(value: S3RNType) {
+		if (this._s3rn && value) {
+			const previousKey = S3RN.encode(this._s3rn);
+			const nextKey = S3RN.encode(value);
+			if (previousKey !== nextKey) {
+				this.tokenStore.release(previousKey);
+			}
+		}
 		this._s3rn = value;
 		if (this._provider) {
 			this.refreshProvider(this.clientToken);
@@ -269,6 +432,14 @@ export class HasProvider extends HasLogging {
 		return tokenPromise;
 	}
 
+	async getRequestToken(): Promise<ClientToken> {
+		this.log("get request token");
+		return this.tokenStore.getTokenOnce(
+			S3RN.encode(this.s3rn),
+			this.path || "unknown",
+		);
+	}
+
 	providerActive() {
 		if (this.clientToken && this._provider) {
 			const tokenIsSet = this._provider.hasUrl(this.clientToken.url);
@@ -280,28 +451,59 @@ export class HasProvider extends HasLogging {
 
 	refreshProvider(clientToken: ClientToken) {
 		// updates the provider when a new token is received
+		// Before any token, access resolves as if the grant were full, so the
+		// first token that withholds writing is a change like any other.
+		const previousWrite = capabilitiesOf(this.clientToken?.authorization).writeContent;
 		this.clientToken = clientToken;
+		const capabilities = capabilitiesOf(clientToken.authorization);
+		this.onClientToken(clientToken);
 
-		if (!this._provider) {
-			// No provider yet - token will be used when ensureRemoteDoc() is called
-			return;
+		if (this._provider) {
+			const result = this._provider.refreshToken(
+				clientToken.url,
+				clientToken.docId,
+				clientToken.token,
+				this.providerCapabilities(clientToken),
+			);
+
+			if (result.urlChanged) {
+				this.log(`Token Refreshed: setting new provider url, ${result.newUrl}`);
+			}
 		}
 
-		const result = this._provider.refreshToken(
-			clientToken.url,
-			clientToken.docId,
-			clientToken.token,
-			clientToken.authorization === "read-only",
-		);
-
-		if (result.urlChanged) {
-			const maskedUrl = result.newUrl.replace(
-				/token=[^&]+/,
-				"token=[REDACTED]",
-			);
-			this.log(`Token Refreshed: setting new provider url, ${maskedUrl}`);
+		if (previousWrite !== capabilities.writeContent) {
+			this.onAccessModeChanged(!capabilities.writeContent);
 		}
 	}
+
+	/** Called when a token refresh flips content-write permission. */
+	protected onAccessModeChanged(_readOnly: boolean): void {}
+
+	/**
+	 * The role policy's content-write answer, or null while roles are
+	 * unknown. Subclasses name their policy source.
+	 */
+	protected expectedWriteContent(): boolean | null {
+		return null;
+	}
+
+	/**
+	 * What the provider may do on the wire: the token's capabilities, capped
+	 * by the role policy. The token is the ceiling; the policy can only
+	 * lower it. A connection opened under a write-scoped token stays
+	 * writable on the server until it closes, so after a demotion the
+	 * client is the only party that can stop publishing promptly.
+	 */
+	private providerCapabilities(clientToken: ClientToken): Capabilities {
+		const capabilities = capabilitiesOf(clientToken.authorization);
+		if (this.expectedWriteContent() === false && capabilities.writeContent) {
+			return { ...capabilities, writeContent: false };
+		}
+		return capabilities;
+	}
+
+	/** Called with every token this host receives. */
+	protected onClientToken(_clientToken: ClientToken): void {}
 
 	public get connected(): boolean {
 		return this.state.status === "connected";
@@ -324,6 +526,11 @@ export class HasProvider extends HasLogging {
 				this.abortProviderSyncWaiters(
 					new Error("Provider connection failed before sync completed"),
 				);
+				this.abortProviderConnectedWaiters(
+					new Error(
+						"Provider connection failed before connection completed",
+					),
+				);
 				return false;
 			});
 	}
@@ -337,13 +544,32 @@ export class HasProvider extends HasLogging {
 
 	get intent(): ConnectionIntent {
 		if (!this._provider) {
-			return "disconnected" as ConnectionIntent;
+			return "disconnected";
 		}
 		return this._provider.intent;
 	}
 
 	public get synced(): boolean {
 		return this._providerSynced;
+	}
+
+	/**
+	 * True once the transport has been held long enough for the provider's
+	 * reconnect backoff to reset — the socket has stayed open for
+	 * RECONNECT_STABILITY_MS without a drop, so `wsUnsuccessfulReconnects` is
+	 * back to zero. A connection still inside a reconnect flap reports connected
+	 * but has a non-zero backoff counter until it settles. Recovery that must
+	 * touch the transport (a fresh connect or a remoteDoc rebuild) waits for this
+	 * level so it never competes with a still-flapping reconnect and drives an
+	 * in-flight reconcile into a transport error.
+	 */
+	public get connectionStable(): boolean {
+		const provider = this._provider;
+		return (
+			this.connected &&
+			provider !== null &&
+			provider.wsUnsuccessfulReconnects === 0
+		);
 	}
 
 	private clearDeferredDisconnect(): void {
@@ -355,6 +581,10 @@ export class HasProvider extends HasLogging {
 			this._provider.off("status", this._deferredDisconnectStatusListener);
 		}
 		this._deferredDisconnectStatusListener = null;
+	}
+
+	protected shouldCompleteDeferredDisconnect(): boolean {
+		return true;
 	}
 
 	deferDisconnectForPendingMessages(timeoutMs: number = 2000): boolean {
@@ -370,6 +600,10 @@ export class HasProvider extends HasLogging {
 				this.clearDeferredDisconnect();
 				return;
 			}
+			if (!this.shouldCompleteDeferredDisconnect()) {
+				this.clearDeferredDisconnect();
+				return;
+			}
 			this.disconnect();
 		};
 
@@ -377,7 +611,10 @@ export class HasProvider extends HasLogging {
 			// YSweetProvider emits "status: connected" before its onopen
 			// handler flushes buffered sync frames. Defer one task so the
 			// pending messages are actually sent before we close the socket.
-			this.timeProvider.setTimeout(finishDisconnect, 0);
+			this._deferredDisconnectTimer = this.timeProvider.setTimeout(
+				finishDisconnect,
+				0,
+			);
 		};
 
 		this._deferredDisconnectStatusListener = (state: ConnectionState) => {
@@ -397,6 +634,10 @@ export class HasProvider extends HasLogging {
 				this.clearDeferredDisconnect();
 				return;
 			}
+			if (!this.shouldCompleteDeferredDisconnect()) {
+				this.clearDeferredDisconnect();
+				return;
+			}
 			this.disconnect();
 		}, timeoutMs);
 
@@ -410,6 +651,13 @@ export class HasProvider extends HasLogging {
 		return true;
 	}
 
+	releaseIdleSession(): void {
+		if (!this.shouldCompleteDeferredDisconnect()) return;
+		if (!this.deferDisconnectForPendingMessages()) {
+			this.disconnect();
+		}
+	}
+
 	disconnect() {
 		this.clearDeferredDisconnect();
 		this.abortProviderSyncWaiters(
@@ -419,7 +667,9 @@ export class HasProvider extends HasLogging {
 		if (this._provider) {
 			this._provider.disconnect();
 		}
-		this.tokenStore.removeFromRefreshQueue(this.guid);
+		// The refresh queue is keyed by the encoded resource name; a
+		// reconnect re-registers through getProviderToken.
+		this.tokenStore.release(S3RN.encode(this.s3rn));
 		this.notifyListeners();
 	}
 
@@ -440,14 +690,61 @@ export class HasProvider extends HasLogging {
 			return Promise.resolve();
 		}
 		const provider = this._provider!;
-		return new Promise((resolve) => {
-			const resolveOnConnect = (state: ConnectionState) => {
+		return new Promise((resolve, reject) => {
+			let settled = false;
+			const cleanup = () => {
+				provider.off("status", handleStatus);
+				provider.off("connection-error", handleConnectionError);
+				this._providerConnectedAbortHandlers.delete(abort);
+			};
+			const finish = () => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				resolve();
+			};
+			const fail = (reason: Error) => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				reject(reason);
+			};
+			const abort = (reason: Error) => {
+				fail(reason);
+			};
+			const checkTerminalState = () => {
+				if (this._provider !== provider) {
+					fail(new Error("Provider was replaced before connection completed"));
+					return;
+				}
+				const state = provider.connectionState;
 				if (state.status === "connected") {
-					provider.off("status", resolveOnConnect);
-					resolve();
+					finish();
+					return;
+				}
+				if (
+					state.status === "disconnected" &&
+					state.intent === "connected" &&
+					typeof provider.canReconnect === "function" &&
+					!provider.canReconnect()
+				) {
+					fail(
+						new Error(
+							"Provider retries were exhausted before connection completed",
+						),
+					);
 				}
 			};
-			provider.on("status", resolveOnConnect);
+			const handleStatus = () => {
+				checkTerminalState();
+			};
+			const handleConnectionError = () => {
+				checkTerminalState();
+			};
+			provider.on("status", handleStatus);
+			provider.on("connection-error", handleConnectionError);
+			this._providerConnectedAbortHandlers.add(abort);
+			checkTerminalState();
 		});
 	}
 
@@ -529,6 +826,13 @@ export class HasProvider extends HasLogging {
 		this._providerSyncAbortHandlers.clear();
 	}
 
+	private abortProviderConnectedWaiters(reason: Error): void {
+		for (const abort of Array.from(this._providerConnectedAbortHandlers)) {
+			abort(reason);
+		}
+		this._providerConnectedAbortHandlers.clear();
+	}
+
 	reset() {
 		this.disconnect();
 		this.clientToken = {
@@ -541,7 +845,7 @@ export class HasProvider extends HasLogging {
 
 
 	private providerConnectionErrorSubscription(
-		f: (event: Event) => void,
+		f: (error: unknown) => void,
 	): Subscription {
 		const on = () => {
 			this._provider?.on("connection-error", f);
@@ -549,11 +853,11 @@ export class HasProvider extends HasLogging {
 		const off = () => {
 			this._provider?.off("connection-error", f);
 		};
-		return { on, off } as Subscription;
+		return { on, off };
 	}
 
 	private providerConnectionCloseSubscription(
-		f: (event: CloseEvent) => void,
+		f: (event: CloseEventLike) => void,
 	): Subscription {
 		const on = () => {
 			this._provider?.on("connection-close", f);
@@ -561,7 +865,7 @@ export class HasProvider extends HasLogging {
 		const off = () => {
 			this._provider?.off("connection-close", f);
 		};
-		return { on, off } as Subscription;
+		return { on, off };
 	}
 
 	protected providerStateSubscription(
@@ -573,11 +877,37 @@ export class HasProvider extends HasLogging {
 		const off = () => {
 			this._provider?.off("status", f);
 		};
-		return { on, off } as Subscription;
+		return { on, off };
+	}
+
+	private providerSyncedSubscription(
+		f: (synced: boolean) => void,
+	): Subscription {
+		const on = () => {
+			this._provider?.on("synced", f);
+		};
+		const off = () => {
+			this._provider?.off("synced", f);
+		};
+		return { on, off };
+	}
+
+	private providerPermissionDeniedSubscription(
+		f: (event: PermissionDeniedEvent) => void,
+	): Subscription {
+		const on = () => {
+			this._provider?.on("permission-denied", f);
+		};
+		const off = () => {
+			this._provider?.off("permission-denied", f);
+		};
+		return { on, off };
 	}
 
 	destroy() {
+		this._offLoginManager?.();
+		this._offLoginManager = null;
 		this.destroyRemoteDoc();
-		this.loginManager = null as any;
+		this.loginManager = null as unknown as typeof this.loginManager;
 	}
 }

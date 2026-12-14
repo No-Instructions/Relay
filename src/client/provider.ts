@@ -4,23 +4,27 @@
  * https://raw.githubusercontent.com/yjs/y-websocket/master/src/y-websocket.js
  */
 
-import * as Y from "yjs"; // eslint-disable-line
+import * as Y from "yjs";
 import * as bc from "lib0/broadcastchannel";
-import * as time from "lib0/time";
 import * as encoding from "lib0/encoding";
 import * as decoding from "lib0/decoding";
 import * as syncProtocol from "y-protocols/sync";
 import * as authProtocol from "y-protocols/auth";
 import * as awarenessProtocol from "y-protocols/awareness";
-import { Observable } from "lib0/observable";
+import { ObservableV2 } from "lib0/observable";
 import * as math from "lib0/math";
 import * as url from "lib0/url";
 import { decode as decodeCBOR } from "cbor-x";
-import { metrics, curryLog } from "../debug";
+import { metrics, curryLog, describeError } from "../debug";
 import type { TimeProvider } from "../TimeProvider";
+
+declare const GIT_TAG: string;
 
 const providerError = curryLog("[YSweetProvider]", "error");
 const providerLog = curryLog("[YSweetProvider]", "log");
+const providerDebug = curryLog("[YSweetProvider]", "debug");
+const providerWarn = curryLog("[YSweetProvider]", "warn");
+import type { Capabilities } from "./types";
 
 export const messageSync = 0;
 export const messageQueryAwareness = 3;
@@ -92,7 +96,7 @@ messageHandlers[messageQueryAwareness] = (
 	_emitSynced,
 	_messageType,
 ) => {
-	if (provider.readOnly) {
+	if (!provider.presence) {
 		return;
 	}
 	encoding.writeVarUint(encoder, messageAwareness);
@@ -142,14 +146,14 @@ messageHandlers[messageEvent] = (
 	const cborData = decoding.readUint8Array(decoder, cborLength);
 
 	try {
-		const eventMessage = decodeCBOR(cborData);
+		const eventMessage = decodeCBOR(cborData) as EventMessage;
 
 		// Only process if we're subscribed to this event type
 		if (provider.eventSubscriptions.has(eventMessage.event_type)) {
 			provider.processEvent(eventMessage);
 		}
 	} catch (error) {
-		providerError(`Failed to decode event message: ${error}`);
+		providerError(`Failed to decode event message: ${describeError(error)}`);
 	}
 };
 
@@ -167,31 +171,104 @@ messageHandlers[messageSubdocs] = (
 		const subdocIndex = normalizeSubdocIndex(decodeCBOR(cborData));
 		provider.handleSubdocIndex(subdocIndex);
 	} catch (error) {
-		providerError(`Failed to decode subdoc index: ${error}`);
+		providerError(`Failed to decode subdoc index: ${describeError(error)}`);
 	}
 };
 
 // @todo - this should depend on awareness.outdatedTime
 const messageReconnectTimeout = 30000;
 
-const permissionDeniedHandler = (provider: YSweetProvider, reason: string) =>
-	console.warn(`Permission denied to access ${provider.url}.\n${reason}`);
+/**
+ * Reconnect backoff schedule. While intent is connected the provider retries
+ * indefinitely — there is no attempt ceiling. The delay grows exponentially
+ * from RECONNECT_BASE_DELAY_MS, doubling on each consecutive failure up to
+ * RECONNECT_MAX_DELAY_MS. Full jitter spreads a reconnecting fleet so a single
+ * server event (deploy, restart, drain) does not produce a synchronized retry
+ * storm. A connection that stays open for RECONNECT_STABILITY_MS is treated as
+ * healthy and resets the schedule so the next drop recovers quickly.
+ */
+export const RECONNECT_BASE_DELAY_MS = 300;
+export const RECONNECT_MAX_DELAY_MS = 30000;
+export const RECONNECT_STABILITY_MS = 30000;
+
+// A refusal means the token is stale. The host fetches a fresh one; the
+// provider's own capabilities are not changed here.
+const permissionDeniedHandler = (provider: YSweetProvider, reason: string) => {
+	providerWarn("Permission denied", {
+		room: provider.roomname,
+		reason,
+	});
+	provider.emit("permission-denied", [{ reason } satisfies PermissionDeniedEvent]);
+};
 
 function reconnectDelay(provider: YSweetProvider): number {
-	return math.min(
-		math.pow(2, provider.wsUnsuccessfulReconnects) * 100,
+	// wsUnsuccessfulReconnects counts closes since the last stable connection,
+	// so the first retry after any close uses the base delay (exponent 0).
+	const exponent = math.max(0, provider.wsUnsuccessfulReconnects - 1);
+	const capped = math.min(
+		RECONNECT_BASE_DELAY_MS * math.pow(2, exponent),
 		provider.maxBackoffTime,
 	);
+	// Full jitter: pick uniformly in [0, capped].
+	return math.floor(Math.random() * capped);
 }
 
 function scheduleReconnect(provider: YSweetProvider): void {
 	if (!provider.canReconnect() || provider._reconnectTimeout !== null) {
 		return;
 	}
+	const delay = reconnectDelay(provider);
+	metrics.recordNetworkWebSocketConnection("relay", "reconnect");
+	providerDebug(
+		`[${provider.roomname}] scheduling reconnect #${provider.wsUnsuccessfulReconnects} in ${delay}ms`,
+	);
 	provider._reconnectTimeout = provider._setTimeout(() => {
 		provider._reconnectTimeout = null;
 		reconnectAfterRefresh(provider);
-	}, reconnectDelay(provider));
+	}, delay);
+}
+
+/**
+ * Record that the provider's socket is gone and schedule its replacement.
+ * The browser's close event arrives here, and so does the liveness check
+ * when it drops a socket the browser has not closed yet.
+ */
+function handleSocketClosed(provider: YSweetProvider, event: CloseEvent): void {
+	metrics.recordNetworkWebSocketConnection("relay", "closed");
+	provider.emit("connection-close", [event, provider]);
+	provider.ws = null;
+	provider.wsconnecting = false;
+	provider.wsConnectStartTime = 0;
+	provider._clearStableTimeout();
+	if (provider.wsconnected) {
+		provider.wsconnected = false;
+		provider.synced = false;
+		// update awareness (all users except local left)
+		awarenessProtocol.removeAwarenessStates(
+			provider.awareness,
+			Array.from(provider.awareness.getStates().keys()).filter(
+				(client) => client !== provider.doc.clientID,
+			),
+			provider,
+		);
+	}
+	// Every close counts against the backoff schedule until a connection
+	// proves stable: a live drop and a never-opened attempt both grow the
+	// delay, so a flapping socket cannot reconnect in a tight loop. The
+	// counter resets once a connection holds (onopen arms _stableTimeout).
+	provider.wsUnsuccessfulReconnects++;
+	provider.emit("status", [
+		{
+			status: "disconnected",
+			intent: provider.intent,
+		},
+	]);
+	// Reconnection continues indefinitely while intent is connected;
+	// canReconnect() only stops the schedule when the user disconnects
+	// (shouldConnect false) or no url is available.
+	if (provider.canReconnect()) {
+		scheduleReconnect(provider);
+	}
 }
 
 function setupReconnect(provider: YSweetProvider): void {
@@ -250,20 +327,25 @@ const readMessage = (
 
 const setupWS = (provider: YSweetProvider) => {
 	if (provider.shouldConnect && provider.ws === null) {
-		const websocket = new provider._WS(provider.url);
+		const websocket = new WebSocket(provider.url);
+		metrics.recordNetworkWebSocketConnection("relay", "attempt");
 		websocket.binaryType = "arraybuffer";
 		provider.ws = websocket;
 		provider.wsconnecting = true;
 		provider.wsconnected = false;
-		provider.wsConnectStartTime = time.getUnixTime();
+		provider.wsConnectStartTime = provider._now();
 		provider.synced = false;
 
 		websocket.onmessage = (event) => {
 			if (provider.ws !== websocket) {
 				return;
 			}
-			provider.wsLastMessageReceived = time.getUnixTime();
-			const encoder = readMessage(provider, new Uint8Array(event.data), true);
+			provider.wsLastMessageReceived = provider._now();
+			const encoder = readMessage(
+				provider,
+				new Uint8Array(event.data as ArrayBuffer),
+				true,
+			);
 			if (encoding.length(encoder) > 1) {
 				websocket.send(encoding.toUint8Array(encoder));
 			}
@@ -272,54 +354,28 @@ const setupWS = (provider: YSweetProvider) => {
 			if (provider.ws !== websocket) {
 				return;
 			}
+			metrics.recordNetworkWebSocketConnection("relay", "error");
 			provider.emit("connection-error", [event, provider]);
 		};
 		websocket.onclose = (event) => {
 			if (provider.ws !== websocket) {
 				return;
 			}
-			provider.emit("connection-close", [event, provider]);
-			provider.ws = null;
-			provider.wsconnecting = false;
-			provider.wsConnectStartTime = 0;
-			const wasConnected = provider.wsconnected;
-			if (provider.wsconnected) {
-				provider.wsconnected = false;
-				provider.synced = false;
-				// update awareness (all users except local left)
-				awarenessProtocol.removeAwarenessStates(
-					provider.awareness,
-					Array.from(provider.awareness.getStates().keys()).filter(
-						(client) => client !== provider.doc.clientID,
-					),
-					provider,
-				);
-			} else {
-				provider.wsUnsuccessfulReconnects++;
-			}
-			provider.emit("status", [
-				{
-					status: "disconnected",
-					intent: provider.intent,
-				},
-			]);
-			// Start with no reconnect timeout and increase timeout by
-			// using exponential backoff starting with 100ms
-			if (provider.canReconnect()) {
-				scheduleReconnect(provider);
-			} else if (!wasConnected) {
-				provider.wsUnsuccessfulReconnects = provider.maxConnectionErrors;
-			}
+			handleSocketClosed(provider, event);
 		};
 		websocket.onopen = () => {
 			if (provider.ws !== websocket) {
 				return;
 			}
-			provider.wsLastMessageReceived = time.getUnixTime();
+			metrics.recordNetworkWebSocketConnection("relay", "connected");
+			provider.wsLastMessageReceived = provider._now();
 			provider.wsconnecting = false;
 			provider.wsconnected = true;
 			provider.wsConnectStartTime = 0;
-			provider.wsUnsuccessfulReconnects = 0;
+			// Don't reset the backoff counter yet — a socket that opens and
+			// immediately drops must keep backing off. The counter resets only
+			// once the connection has held for RECONNECT_STABILITY_MS.
+			provider._armStableTimeout();
 			provider.emit("status", [
 				{
 					status: "connected",
@@ -359,7 +415,7 @@ const setupWS = (provider: YSweetProvider) => {
 			});
 			// broadcast local awareness state
 			if (provider.awareness.getLocalState() !== null) {
-				if (!provider.readOnly) {
+				if (provider.presence) {
 					const encoderAwarenessState = encoding.createEncoder();
 					encoding.writeVarUint(encoderAwarenessState, messageAwareness);
 					encoding.writeVarUint8Array(
@@ -381,11 +437,15 @@ const setupWS = (provider: YSweetProvider) => {
 	}
 };
 
-const broadcastMessage = (provider: YSweetProvider, buf: ArrayBuffer) => {
+const broadcastMessage = (
+	provider: YSweetProvider,
+	buf: Uint8Array,
+	bufferWhileDisconnected: boolean = true,
+) => {
 	const ws = provider.ws;
 	if (provider.wsconnected && ws && ws.readyState === ws.OPEN) {
 		ws.send(buf);
-	} else {
+	} else if (bufferWhileDisconnected) {
 		// Buffer the message — flushed in onopen when WebSocket connects
 		provider._pendingMessages.push(buf);
 	}
@@ -394,27 +454,19 @@ const broadcastMessage = (provider: YSweetProvider, buf: ArrayBuffer) => {
 	}
 };
 
-type WebSocketPolyfillType = {
-	new (url: string | URL, protocols?: string | string[] | undefined): WebSocket;
-	prototype: WebSocket;
-	readonly CLOSED: number;
-	readonly CLOSING: number;
-	readonly CONNECTING: number;
-	readonly OPEN: number;
-};
-
 export type YSweetProviderParams = {
 	connect?: boolean;
 	awareness?: awarenessProtocol.Awareness;
 	params?: {
 		[x: string]: string;
 	};
-	WebSocketPolyfill?: WebSocketPolyfillType;
 	resyncInterval?: number;
 	maxBackoffTime?: number;
 	disableBc?: boolean;
-	maxConnectionErrors?: number;
+	/** Shorthand for a grant that may not write content but keeps presence. */
 	readOnly?: boolean;
+	/** What the connection's grant allows; overrides readOnly when given. */
+	capabilities?: Capabilities;
 	timeProvider?: TimeProvider;
 };
 
@@ -430,13 +482,31 @@ export interface ConnectionState {
 	intent: ConnectionIntent;
 }
 
+export interface PermissionDeniedEvent {
+	reason: string;
+}
+
+/** The close details the provider reports, from a socket or its own disconnect. */
+export type CloseEventLike = Pick<CloseEvent, "code" | "reason" | "wasClean">;
+
+/** The events the provider emits, with each listener's signature. */
+export interface YSweetProviderEvents {
+	status: (state: ConnectionState) => void;
+	synced: (synced: boolean) => void;
+	sync: (synced: boolean) => void;
+	"connection-error": (error: unknown, provider: YSweetProvider) => void;
+	"connection-close": (event: CloseEventLike, provider: YSweetProvider) => void;
+	"permission-denied": (event: PermissionDeniedEvent) => void;
+	event: (message: EventMessage) => void;
+}
+
 export interface EventMessage {
 	event_id: string;
 	event_type: string;
 	doc_id: string;
 	timestamp: number;
 	user?: string;
-	metadata?: Record<string, any>;
+	metadata?: Record<string, unknown>;
 	update?: Uint8Array;
 }
 
@@ -552,15 +622,13 @@ function normalizeSubdocLastSeen(value: unknown): number | undefined {
  * import { YSweetProvider } from 'y-websocket'
  * const doc = new Y.Doc()
  * const provider = new YSweetProvider('http://localhost:1234', 'my-document-name', doc)
- * @extends {Observable<string>}
  */
-export class YSweetProvider extends Observable<string> {
+export class YSweetProvider extends ObservableV2<YSweetProviderEvents> {
 	maxBackoffTime: number;
 	bcChannel: string;
 	url: string;
 	roomname: string;
 	doc: Y.Doc;
-	_WS: WebSocketPolyfillType;
 	awareness: awarenessProtocol.Awareness;
 	wsconnected: boolean;
 	wsconnecting: boolean;
@@ -569,26 +637,31 @@ export class YSweetProvider extends Observable<string> {
 	wsUnsuccessfulReconnects: number;
 	messageHandlers: Array<HandlerFunction>;
 	/** Messages buffered while WebSocket was not ready. Flushed on next send. */
-	_pendingMessages: ArrayBuffer[];
+	_pendingMessages: Uint8Array[];
 	_synced: boolean;
 	ws: WebSocket | null;
 	wsLastMessageReceived: number;
 	wsConnectStartTime: number;
 	shouldConnect: boolean;
 	_resyncInterval: ReturnType<typeof setInterval> | number; // TODO: is setting this to 0 used as null?
-	_bcSubscriber: (...args: any[]) => any;
+	_bcSubscriber: (data: ArrayBuffer, origin: unknown) => void;
 	_updateHandler: (
-		arg0: Uint8Array,
-		arg1: any,
-		arg2: Y.Doc,
-		arg3: Y.Transaction,
+		update: Uint8Array,
+		origin: unknown,
+		doc: Y.Doc,
+		tr: Y.Transaction,
 	) => void;
-	_awarenessUpdateHandler: (...args: any[]) => any;
-	_unloadHandler: (...args: any[]) => any;
+	_awarenessUpdateHandler: (
+		changes: { added: number[]; updated: number[]; removed: number[] },
+		origin: unknown,
+	) => void;
+	_unloadHandler: () => void;
 	_checkInterval: ReturnType<typeof setInterval> | number;
 	_reconnectTimeout: ReturnType<typeof setTimeout> | null;
-	maxConnectionErrors: number;
+	/** Timer that marks a held connection healthy and resets the backoff. */
+	_stableTimeout: ReturnType<typeof setTimeout> | null;
 	readOnly: boolean;
+	presence: boolean;
 	eventSubscriptions: Set<string>;
 	eventCallbacks: Map<string, EventCallback[]>;
 	onSubdocIndex: SubdocIndexCallback | null;
@@ -654,7 +727,6 @@ export class YSweetProvider extends Observable<string> {
 	 * @param opts.connect - connect option
 	 * @param opts.awareness - awareness protocol instance
 	 * @param opts.params - parameters
-	 * @param opts.WebSocketPolyfill - WebSocket polyfill
 	 * @param opts.resyncInterval - resync interval
 	 * @param opts.maxBackoffTime - maximum backoff time
 	 * @param opts.disableBc - disable broadcast channel
@@ -667,12 +739,11 @@ export class YSweetProvider extends Observable<string> {
 			connect = true,
 			awareness = new awarenessProtocol.Awareness(doc),
 			params = {},
-			WebSocketPolyfill = WebSocket,
 			resyncInterval = -1,
-			maxBackoffTime = 2500,
+			maxBackoffTime = RECONNECT_MAX_DELAY_MS,
 			disableBc = false,
-			maxConnectionErrors = 3,
 			readOnly = false,
+			capabilities,
 			timeProvider,
 		}: YSweetProviderParams = {},
 	) {
@@ -692,7 +763,6 @@ export class YSweetProvider extends Observable<string> {
 			(encodedParams.length === 0 ? "" : "?" + encodedParams);
 		this.roomname = roomname;
 		this.doc = doc;
-		this._WS = WebSocketPolyfill;
 		this.awareness = awareness;
 		this.wsconnected = false;
 		this._pendingMessages = [];
@@ -700,14 +770,15 @@ export class YSweetProvider extends Observable<string> {
 		this.bcconnected = false;
 		this.disableBc = disableBc;
 		this.wsUnsuccessfulReconnects = 0;
-		this.readOnly = readOnly;
+		const grant = capabilities ?? { writeContent: !readOnly, presence: true };
+		this.readOnly = !grant.writeContent;
+		this.presence = grant.presence;
 		this.messageHandlers = messageHandlers.slice();
 		this._synced = false;
 		this.ws = null;
 		this.wsLastMessageReceived = 0;
 		this.wsConnectStartTime = 0;
 		this.shouldConnect = connect;
-		this.maxConnectionErrors = maxConnectionErrors;
 		this.eventSubscriptions = new Set();
 		this.eventCallbacks = new Map();
 		this.onSubdocIndex = null;
@@ -731,7 +802,7 @@ export class YSweetProvider extends Observable<string> {
 			}, resyncInterval);
 		}
 
-		this._bcSubscriber = (data: ArrayBuffer, origin: any) => {
+		this._bcSubscriber = (data: ArrayBuffer, origin: unknown) => {
 			if (origin !== this) {
 				const encoder = readMessage(this, new Uint8Array(data), false);
 				if (encoding.length(encoder) > 1) {
@@ -743,7 +814,7 @@ export class YSweetProvider extends Observable<string> {
 		/**
 		 * Listens to Yjs updates and sends them to remote peers (ws and broadcastchannel)
 		 */
-		this._updateHandler = (update: Uint8Array, origin: any) => {
+		this._updateHandler = (update: Uint8Array, origin: unknown) => {
 			if (origin !== this) {
 				if (this.readOnly) {
 					return;
@@ -758,7 +829,7 @@ export class YSweetProvider extends Observable<string> {
 			}
 		};
 
-		this.doc.on("update", this._updateHandler as any);
+		this.doc.on("update", this._updateHandler);
 
 		// TODO: I think we can get more specific with the array types.
 		// They are not documented here so we need to do some digging.
@@ -768,20 +839,33 @@ export class YSweetProvider extends Observable<string> {
 				added,
 				updated,
 				removed,
-			}: { added: Array<any>; updated: Array<any>; removed: Array<any> },
-			_origin: any,
+			}: { added: Array<number>; updated: Array<number>; removed: Array<number> },
+			_origin: unknown,
 		) => {
-			if (this.readOnly) {
+			if (!this.presence) {
 				return;
 			}
-			const changedClients = added.concat(updated).concat(removed);
+			// Only this client's own state goes out. Peers' updates already
+			// came from the server; sending them back would have every client
+			// echo every cursor move, and the server relay each echo to every
+			// other client.
+			const changedClients = added
+				.concat(updated)
+				.concat(removed)
+				.filter((clientID) => clientID === doc.clientID);
+			if (changedClients.length === 0) {
+				return;
+			}
 			const encoder = encoding.createEncoder();
 			encoding.writeVarUint(encoder, messageAwareness);
 			encoding.writeVarUint8Array(
 				encoder,
 				awarenessProtocol.encodeAwarenessUpdate(awareness, changedClients),
 			);
-			broadcastMessage(this, encoding.toUint8Array(encoder));
+			// The opening handshake sends the current local awareness state.
+			// Buffering transient states while the socket is closed can replay
+			// a stale join after the owner has already withdrawn presence.
+			broadcastMessage(this, encoding.toUint8Array(encoder), false);
 		};
 
 		this._unloadHandler = () => {
@@ -793,9 +877,10 @@ export class YSweetProvider extends Observable<string> {
 		};
 
 		if (typeof window !== "undefined") {
-			window.addEventListener("unload", this._unloadHandler as any);
+			window.addEventListener("unload", this._unloadHandler);
+			/* global process -- Node hosts without a window (headless Relay) expose process for exit cleanup. */
 		} else if (typeof process !== "undefined") {
-			process.on("exit", this._unloadHandler as any);
+			process.on("exit", this._unloadHandler);
 		}
 
 		awareness.on("update", this._awarenessUpdateHandler);
@@ -803,18 +888,16 @@ export class YSweetProvider extends Observable<string> {
 			if (
 				this.wsconnected &&
 				messageReconnectTimeout <
-					time.getUnixTime() - this.wsLastMessageReceived
+					this._now() - this.wsLastMessageReceived
 			) {
-				// no message received in a long time - not even your own awareness
-				// updates (which are updated every 15 seconds)
-				this.ws?.close();
+				this._dropSilentSocket();
 			}
 			if (
 				this.wsconnecting &&
 				this.ws?.readyState === WebSocket.CONNECTING &&
 				this.wsConnectStartTime > 0 &&
 				messageReconnectTimeout <
-					time.getUnixTime() - this.wsConnectStartTime
+					this._now() - this.wsConnectStartTime
 			) {
 				// Connection attempt is stuck in CONNECTING with no transition.
 				// Force-close so onclose can run backoff/retry logic.
@@ -822,8 +905,74 @@ export class YSweetProvider extends Observable<string> {
 			}
 		}, messageReconnectTimeout / 10);
 		this._reconnectTimeout = null;
+		this._stableTimeout = null;
 		if (connect) {
 			this.connect();
+		}
+	}
+
+	/**
+	 * The clock the liveness checks run on. Reads the injected time provider
+	 * so a test clock moves it; the default is the wall clock.
+	 */
+	_now(): number {
+		return this._timeProvider ? this._timeProvider.now() : Date.now();
+	}
+
+	/**
+	 * Drop a socket that has delivered nothing for messageReconnectTimeout,
+	 * not even the awareness echoes a live connection carries every 15s. A
+	 * plain close() starts the closing handshake and waits for the server's
+	 * close frame; over a dead path that frame never comes, and Chromium fires
+	 * onclose only after its own 60s handshake timeout. Detach the socket so
+	 * that late event is ignored, then run the close bookkeeping now so the
+	 * reconnect schedule starts immediately.
+	 */
+	_dropSilentSocket(): void {
+		const ws = this.ws;
+		if (!ws) return;
+		providerDebug(
+			`[${this.roomname}] no message in ${messageReconnectTimeout}ms; dropping the socket`,
+		);
+		ws.onopen = null;
+		ws.onmessage = null;
+		ws.onerror = null;
+		ws.onclose = null;
+		try {
+			ws.close();
+		} catch {
+			// The socket is detached either way; a close refused mid-handshake
+			// changes nothing below.
+		}
+		handleSocketClosed(this, {
+			code: 4000,
+			reason: "no message received",
+			wasClean: false,
+		} as CloseEvent);
+	}
+
+	/**
+	 * Arm the stability timer. If the current connection stays open for
+	 * RECONNECT_STABILITY_MS, the backoff counter resets so the next drop
+	 * recovers from the base delay instead of a grown one.
+	 */
+	_armStableTimeout(): void {
+		this._clearStableTimeout();
+		this._stableTimeout = this._setTimeout(() => {
+			this._stableTimeout = null;
+			if (this.wsUnsuccessfulReconnects !== 0) {
+				providerDebug(
+					`[${this.roomname}] connection held ${RECONNECT_STABILITY_MS}ms; reset reconnect backoff`,
+				);
+			}
+			this.wsUnsuccessfulReconnects = 0;
+		}, RECONNECT_STABILITY_MS);
+	}
+
+	_clearStableTimeout(): void {
+		if (this._stableTimeout !== null) {
+			this._clearTimeout(this._stableTimeout);
+			this._stableTimeout = null;
 		}
 	}
 
@@ -845,12 +994,18 @@ export class YSweetProvider extends Observable<string> {
 	/**
 	 * Override once to handle race condition where synced event already fired
 	 */
-	once(name: string, f: (...args: any[]) => void) {
+	once<Name extends keyof YSweetProviderEvents>(
+		name: Name,
+		f: YSweetProviderEvents[Name],
+	): void {
 		if (name === "synced" && this._synced) {
-			this._setTimeout(() => f(this._synced), 0);
-			return this;
+			const onSynced = f as YSweetProviderEvents["synced"];
+			queueMicrotask(() => {
+				if (this._synced) onSynced(this._synced);
+			});
+			return;
 		}
-		return super.once(name, f);
+		super.once(name, f);
 	}
 
 	/**
@@ -878,11 +1033,10 @@ export class YSweetProvider extends Observable<string> {
 	}
 
 	canReconnect(): boolean {
-		return (
-			!!this.url &&
-			this.shouldConnect &&
-			this.wsUnsuccessfulReconnects < this.maxConnectionErrors
-		);
+		// Reconnection is indefinite while intent is connected — there is no
+		// attempt ceiling. Only an intentional disconnect (shouldConnect false)
+		// or a missing url stops the schedule.
+		return !!this.url && this.shouldConnect;
 	}
 
 	destroy() {
@@ -894,6 +1048,7 @@ export class YSweetProvider extends Observable<string> {
 			this._clearTimeout(this._reconnectTimeout);
 			this._reconnectTimeout = null;
 		}
+		this._clearStableTimeout();
 
 		if (this.ws) {
 			this.ws.onopen = null;
@@ -918,10 +1073,13 @@ export class YSweetProvider extends Observable<string> {
 		this.lastSubdocIndex = null;
 
 		if (typeof window !== "undefined") {
-			window.removeEventListener("unload", this._unloadHandler as any);
-			window.clearInterval(this.awareness._checkInterval);
+			window.removeEventListener("unload", this._unloadHandler);
+			const checkInterval: unknown = this.awareness._checkInterval;
+			if (typeof checkInterval === "number") {
+				window.clearInterval(checkInterval);
+			}
 		} else if (typeof process !== "undefined") {
-			process.off("exit", this._unloadHandler as any);
+			process.off("exit", this._unloadHandler);
 		}
 		this.awareness.off("update", this._awarenessUpdateHandler);
 		this.doc.off("update", this._updateHandler);
@@ -933,7 +1091,7 @@ export class YSweetProvider extends Observable<string> {
 			return;
 		}
 		if (!this.bcconnected) {
-			bc.subscribe(this.bcChannel, this._bcSubscriber as any);
+			bc.subscribe(this.bcChannel, this._bcSubscriber);
 			this.bcconnected = true;
 		}
 		// send sync step1 to bc
@@ -974,9 +1132,9 @@ export class YSweetProvider extends Observable<string> {
 	}
 
 	disconnectBc() {
-		if (this.readOnly) {
+		if (!this.presence) {
 			if (this.bcconnected) {
-				bc.unsubscribe(this.bcChannel, this._bcSubscriber as any);
+				bc.unsubscribe(this.bcChannel, this._bcSubscriber);
 				this.bcconnected = false;
 			}
 			return;
@@ -992,14 +1150,15 @@ export class YSweetProvider extends Observable<string> {
 				new Map(),
 			),
 		);
-		broadcastMessage(this, encoding.toUint8Array(encoder));
+		broadcastMessage(this, encoding.toUint8Array(encoder), false);
 		if (this.bcconnected) {
-			bc.unsubscribe(this.bcChannel, this._bcSubscriber as any);
+			bc.unsubscribe(this.bcChannel, this._bcSubscriber);
 			this.bcconnected = false;
 		}
 	}
 
 	disconnect() {
+		const hadSocket = this.ws !== null;
 		this.shouldConnect = false;
 		this.wsconnected = false;
 		this.wsconnecting = false;
@@ -1009,18 +1168,32 @@ export class YSweetProvider extends Observable<string> {
 			this._clearTimeout(this._reconnectTimeout);
 			this._reconnectTimeout = null;
 		}
+		this._clearStableTimeout();
 		this.disconnectBc();
 		if (this.ws !== null) {
 			this.ws.close();
 			this.ws = null;
 		}
+		if (hadSocket) {
+			// websocket.onclose ignores sockets the provider no longer owns,
+			// so an intentional disconnect announces the closure itself.
+			this.emit("connection-close", [
+				{ code: 1000, reason: "client disconnect", wasClean: true },
+				this,
+			]);
+		}
+	}
+
+	setCapabilities(capabilities: Capabilities) {
+		this.readOnly = !capabilities.writeContent;
+		this.presence = capabilities.presence;
+		if (this.readOnly) {
+			this._pendingMessages = [];
+		}
 	}
 
 	setReadOnly(readOnly: boolean) {
-		this.readOnly = readOnly;
-		if (readOnly) {
-			this._pendingMessages = [];
-		}
+		this.setCapabilities({ writeContent: !readOnly, presence: this.presence });
 	}
 
 	connect() {
@@ -1030,13 +1203,9 @@ export class YSweetProvider extends Observable<string> {
 			return;
 		}
 		if (!this.wsconnected && this.ws === null) {
-			// User-initiated reconnects should start a fresh retry budget.
-			// Without this, a previous exhausted reconnect cycle can leave the
-			// provider permanently offline until the plugin is recreated.
-			if (
-				wasDisconnected ||
-				this.wsUnsuccessfulReconnects >= this.maxConnectionErrors
-			) {
+			// An explicit connect after an intentional disconnect starts a
+			// fresh retry budget so the first attempt fires without backoff.
+			if (wasDisconnected) {
 				this.wsUnsuccessfulReconnects = 0;
 			}
 			setupWS(this);
@@ -1055,16 +1224,16 @@ export class YSweetProvider extends Observable<string> {
 		serverUrl: string,
 		roomname: string,
 		token: string,
-		readOnly?: boolean,
+		capabilities?: Capabilities,
 	): { urlChanged: boolean; newUrl: string } {
-		if (readOnly !== undefined) {
-			this.setReadOnly(readOnly);
+		if (capabilities !== undefined) {
+			this.setCapabilities(capabilities);
 		}
 		// ensure that url is always ends with /
 		while (serverUrl[serverUrl.length - 1] === "/") {
 			serverUrl = serverUrl.slice(0, serverUrl.length - 1);
 		}
-		const params = { token };
+		const params = { token, v: GIT_TAG };
 		const encodedParams = url.encodeQueryParams(params);
 		const newUrl =
 			serverUrl +
@@ -1165,7 +1334,7 @@ export class YSweetProvider extends Observable<string> {
 			try {
 				callback(eventMessage);
 			} catch (error) {
-				providerError(`Event callback error: ${error}`);
+				providerError(`Event callback error: ${describeError(error)}`);
 			}
 		});
 	}
@@ -1239,7 +1408,7 @@ export class YSweetProvider extends Observable<string> {
 			try {
 				callback(serverIndex);
 			} catch (error) {
-				providerError(`Subdoc index callback error: ${error}`);
+				providerError(`Subdoc index callback error: ${describeError(error)}`);
 			}
 		}
 	}

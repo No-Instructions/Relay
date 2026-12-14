@@ -47,6 +47,8 @@ export class DeviceManager extends Observable<DeviceManager> {
 	getDeviceId(): string {
 		if (this.deviceId) return this.deviceId;
 
+		// The device id identifies this installation across every vault, so it
+		// lives in localStorage rather than App's vault-scoped storage.
 		let id = localStorage.getItem(DEVICE_ID_KEY);
 		if (!id) {
 			id = generatePocketBaseId();
@@ -118,9 +120,10 @@ export class DeviceManager extends Observable<DeviceManager> {
 				user: userId,
 			});
 			this.log("Created new device record:", deviceId);
-		} catch (e: any) {
+		} catch (e) {
 			// Record may already exist, try to update
-			if (e.status === 400 || e.status === 409) {
+			const status = (e as { status?: number }).status;
+			if (status === 400 || status === 409) {
 				try {
 					await pb.collection("devices").update(deviceId, {
 						platform: platform,
@@ -152,9 +155,10 @@ export class DeviceManager extends Observable<DeviceManager> {
 				user: userId,
 			});
 			this.log("Created new vault record:", vaultId);
-		} catch (e: any) {
+		} catch (e) {
 			// Record may already exist, try to update
-			if (e.status === 400 || e.status === 409) {
+			const status = (e as { status?: number }).status;
+			if (status === 400 || status === 409) {
 				try {
 					await pb.collection("vaults").update(vaultId, {
 						device: deviceId,

@@ -13,7 +13,8 @@ import { Document } from "src/Document";
 import Pill from "src/components/Pill.svelte";
 import TextPill from "src/components/TextPill.svelte";
 import UploadPill from "src/components/UploadPill.svelte";
-import { flags, withAnyOf, withFlag } from "src/flagManager";
+import { mountComponent, type MountedComponent } from "src/ui/svelteHost.svelte";
+import { withAnyOf, withFlag } from "src/flagManager";
 import { flag } from "src/flags";
 import type { BackgroundSync, QueueItem } from "src/BackgroundSync";
 import type { Unsubscriber } from "src/observable/Observable";
@@ -22,6 +23,12 @@ import type { SyncStatus } from "src/merge-hsm/types";
 import { SyncFile, isSyncFile } from "src/SyncFile";
 import { Canvas } from "src/Canvas";
 import { curryLog, metrics } from "src/debug";
+import { isDestroyedError } from "src/DestroyedError";
+import type { MergeHSM } from "src/merge-hsm/MergeHSM";
+import { changedQueueItemPaths } from "src/ui/FolderNavRefresh";
+import { notSyncedPillState } from "../notSyncedState";
+import { caseConflictState, type ExplainCaseConflict } from "../caseConflictState";
+export { notSyncedPillState, type NotSyncedPillState } from "../notSyncedState";
 
 class SiblingWatcher {
 	mutationObserver: MutationObserver | null;
@@ -161,12 +168,12 @@ function fileHasConflict(sharedFolder: SharedFolder, guid: string): boolean {
 	const mergeManager = sharedFolder.mergeManager;
 	if (!mergeManager) return false;
 
-	const file = sharedFolder.files.get(guid) as any;
-	const hsm = file?.hsm;
+	const file = sharedFolder.files.get(guid);
+	const hsm = (file as { hsm?: MergeHSM | null } | undefined)?.hsm;
 	if (hsm) {
-		const status = hsm.getSyncStatus?.() as SyncStatus | undefined;
+		const status = hsm.getSyncStatus() as SyncStatus | undefined;
 		if (syncStatusHasConflict(status)) return true;
-		if (typeof hsm.getConflictData === "function" && hsm.getConflictData()) return true;
+		if (typeof hsm.getConflict === "function" && hsm.getConflict()) return true;
 		return false;
 	}
 	const status = mergeManager.syncStatus.get<SyncStatus>(guid);
@@ -176,7 +183,7 @@ function fileHasConflict(sharedFolder: SharedFolder, guid: string): boolean {
 class PillDecoration {
 	el: HTMLElement;
 	sharedFolder: SharedFolder;
-	pill: Pill;
+	pill: MountedComponent;
 	unsubscribe: Unsubscribe;
 
 	constructor(el: HTMLElement, sharedFolder: SharedFolder) {
@@ -192,15 +199,15 @@ class PillDecoration {
 
 		this.el = el;
 		this.el.addClass("system3-pill");
+		this.el.setAttribute("data-relay-state", this.sharedFolder.state.status);
 
-		this.pill = new Pill({
+		this.pill = mountComponent(Pill, {
 			target: this.el,
 			props: {
 				status: this.sharedFolder.state.status,
 				relayId: this.sharedFolder.relayId,
 				remote: this.sharedFolder.remote,
 				localOnly: this.sharedFolder.localOnly,
-				enableDraftMode: flags().enableDraftMode,
 				progress: 0,
 				showProgress: false,
 				syncStatus: "pending",
@@ -210,12 +217,12 @@ class PillDecoration {
 		const unsubs: Unsubscribe[] = [];
 		unsubs.push(
 			this.sharedFolder.subscribe(this.el, (state: ConnectionState) => {
-				this.pill.$set({
+				this.el.setAttribute("data-relay-state", state.status);
+				this.pill.set({
 					status: state.status,
 					relayId: this.sharedFolder.relayId,
 					remote: this.sharedFolder.remote,
 					localOnly: this.sharedFolder.localOnly,
-					enableDraftMode: flags().enableDraftMode,
 				});
 			}),
 		);
@@ -224,7 +231,7 @@ class PillDecoration {
 			this.sharedFolder.backgroundSync.subscribeToFolderSyncSnapshot(
 				this.sharedFolder,
 				(snapshot) => {
-					this.pill.$set({
+					this.pill.set({
 						progress: snapshot.percent,
 						showProgress: snapshot.showProgress,
 						syncStatus: snapshot.progressStatus,
@@ -236,9 +243,10 @@ class PillDecoration {
 	}
 
 	destroy() {
-		this.pill.$destroy();
+		this.pill.destroy();
 		this.unsubscribe();
 		this.el.removeClass("system3-pill");
+		this.el.removeAttribute("data-relay-state");
 	}
 }
 
@@ -250,7 +258,10 @@ class FolderPillVisitor extends BaseVisitor<PillDecoration> {
 		sharedFolder?: SharedFolder,
 	): PillDecoration | null {
 		if (sharedFolder && sharedFolder.path === folder.path) {
-			return storage || new PillDecoration(item.selfEl, sharedFolder);
+			return (
+				storage ||
+				new PillDecoration(item.selfEl, sharedFolder)
+			);
 		}
 		if (storage) {
 			storage.destroy();
@@ -318,25 +329,30 @@ class IgnoredFolderVisitor extends BaseVisitor<IgnoredFolderDecoration> {
 }
 
 class QueueWatcher implements Destroyable {
-	private unsubscribers: Unsubscriber[] = [];
 	private titleEl: HTMLElement;
+	private destroyed = false;
 
 	constructor(
 		private el: HTMLElement,
 		private path: string,
 		private activeSync: ObservableSet<QueueItem>,
 		private activeDownloads: ObservableSet<QueueItem>,
+		private onDestroyed: (watcher: QueueWatcher) => void,
 	) {
 		this.titleEl = el.querySelector(".nav-file-title") || el;
-
-		this.unsubscribers.push(
-			this.activeSync.subscribe(() => this.checkStatus()),
-			this.activeDownloads.subscribe(() => this.checkStatus()),
-		);
 		this.checkStatus();
 	}
 
-	private checkStatus() {
+	matches(path: string): boolean {
+		return !this.destroyed && this.path === path;
+	}
+
+	update(): void {
+		if (this.destroyed) return;
+		this.checkStatus();
+	}
+
+	private checkStatus(): void {
 		const isSyncing = this.activeSync.some((item) => item.path === this.path);
 		const isDownloading = this.activeDownloads.some(
 			(item) => item.path === this.path,
@@ -355,19 +371,52 @@ class QueueWatcher implements Destroyable {
 		}
 	}
 
-	destroy() {
-		this.titleEl.removeClass("system3-uploading");
+	destroy(): void {
+		if (this.destroyed) return;
+		this.destroyed = true;
+		this.titleEl.removeClass("system3-syncing");
 		this.titleEl.removeClass("system3-downloading");
-		this.unsubscribers.forEach((unsub) => unsub());
+		this.onDestroyed(this);
 	}
 }
 
 class QueueWatcherVisitor extends BaseVisitor<QueueWatcher> {
+	private watchersByPath = new Map<string, Set<QueueWatcher>>();
+
 	constructor(
 		private activeSync: ObservableSet<QueueItem>,
 		private activeDownloads: ObservableSet<QueueItem>,
 	) {
 		super();
+	}
+
+	private createWatcher(el: HTMLElement, path: string): QueueWatcher {
+		const watcher = new QueueWatcher(
+			el,
+			path,
+			this.activeSync,
+			this.activeDownloads,
+			(destroyed) => {
+				const watchers = this.watchersByPath.get(path);
+				watchers?.delete(destroyed);
+				if (watchers?.size === 0) this.watchersByPath.delete(path);
+			},
+		);
+		let watchers = this.watchersByPath.get(path);
+		if (!watchers) {
+			watchers = new Set();
+			this.watchersByPath.set(path, watchers);
+		}
+		watchers.add(watcher);
+		return watcher;
+	}
+
+	refresh(paths: ReadonlySet<string>): void {
+		for (const path of paths) {
+			for (const watcher of this.watchersByPath.get(path) ?? []) {
+				watcher.update();
+			}
+		}
 	}
 
 	visitFile(
@@ -383,15 +432,12 @@ class QueueWatcherVisitor extends BaseVisitor<QueueWatcher> {
 			!sharedFolder.isIgnoredVaultPath(file.path) &&
 			Document.checkExtension(file.path)
 		) {
-			return (
-				storage ||
-				new QueueWatcher(
-					item.el,
-					file.path,
-					this.activeSync,
-					this.activeDownloads,
-				)
-			);
+			if (storage?.matches(file.path)) {
+				storage.update();
+				return storage;
+			}
+			storage?.destroy();
+			return this.createWatcher(item.el, file.path);
 		}
 		if (storage) {
 			storage.destroy();
@@ -401,12 +447,13 @@ class QueueWatcherVisitor extends BaseVisitor<QueueWatcher> {
 }
 
 class FilePillDecoration {
-	pill?: TextPill;
+	pill?: MountedComponent;
 	unsubscribes: Unsubscriber[] = [];
 
 	constructor(
 		private el: HTMLElement,
 		public file: SyncFile,
+		private openUploadSettings?: (file: SyncFile) => void,
 	) {
 		this.el.querySelectorAll(".system3-uploadpill").forEach((el) => {
 			el.remove();
@@ -425,20 +472,27 @@ class FilePillDecoration {
 		}
 		const tag = this.file.tag;
 		if (!tag) {
-			this.pill?.$destroy();
+			this.pill?.destroy();
+			this.pill = undefined;
 			return;
 		}
+		const status = this.file.uploadError
+			? ("error" as const)
+			: this.file.pending
+				? ("pending" as const)
+				: ("unknown" as const);
+		const openSettings = this.openUploadSettings && this.file.blockedByUploadLimit
+			? () => this.openUploadSettings?.(this.file) : undefined;
+		const props = {
+			text: tag,
+			label: this.file.uploadError ?? tag,
+			status,
+			openSettings,
+		};
 		if (!this.pill) {
-			this.pill = new UploadPill({
-				target: this.el,
-				props: {
-					text: tag,
-				},
-			});
+			this.pill = mountComponent(UploadPill, { target: this.el, props });
 		} else {
-			this.pill.$set({
-				text: tag,
-			});
+			this.pill.set(props);
 		}
 	}
 
@@ -447,12 +501,14 @@ class FilePillDecoration {
 		this.el.querySelectorAll(".system3-uploadpill").forEach((el) => {
 			el.remove();
 		});
-		this.pill?.$destroy();
-		this.file = null as any;
+		this.pill?.destroy();
+		this.file = null as unknown as typeof this.file;
 	}
 }
 
 class FilePillVisitor extends BaseVisitor<FilePillDecoration> {
+	constructor(private openUploadSettings?: (file: SyncFile) => void) { super(); }
+
 	visitFile(
 		tfile: TFile,
 		item: FileItem,
@@ -467,12 +523,12 @@ class FilePillVisitor extends BaseVisitor<FilePillDecoration> {
 		) {
 			if (sharedFolder.ready && sharedFolder.connected) {
 				try {
-					const file = sharedFolder.proxy.viewSyncFile(tfile.path);
+					const file = sharedFolder.proxy.viewSyncFile(tfile);
 					if (file && isSyncFile(file)) {
 						if (storage && storage.file === file) {
 							return storage;
 						}
-						return new FilePillDecoration(item.selfEl, file);
+						return new FilePillDecoration(item.selfEl, file, this.openUploadSettings);
 					}
 				} catch (e) {
 					const error = curryLog("FilePillVisitor.visitFile", "error");
@@ -488,60 +544,147 @@ class FilePillVisitor extends BaseVisitor<FilePillDecoration> {
 }
 
 class NotSyncedPillDecoration {
-	pill: TextPill;
+	pill: MountedComponent;
 	unsubscribe?: () => void;
 
 	constructor(
 		private el: HTMLElement,
 		label: string,
+		reason: string,
 	) {
 		this.el.querySelectorAll(".system3-filepill").forEach((el) => {
 			el.remove();
 		});
 		// TODO: Ensure the not-synced pill comes last
-		this.pill = new TextPill({
+		this.pill = mountComponent(TextPill, {
 			target: this.el,
 			props: {
 				text: "NOT SYNCED",
 				label,
+				reason,
 			},
 		});
 	}
 
-	setLabel(label: string) {
-		this.pill.$set({ label });
+	setLabel(label: string, reason: string) {
+		this.pill.set({ label, reason });
 	}
 
 	destroy() {
-		this.pill.$destroy();
+		this.pill.destroy();
 		this.el.querySelectorAll(".system3-filepill").forEach((el) => {
 			el.remove();
 		});
 	}
 }
 
-class NotSyncedPillVisitor extends BaseVisitor<NotSyncedPillDecoration> {
+export class NotSyncedPillVisitor extends BaseVisitor<NotSyncedPillDecoration> {
 	visitFile(
 		file: TFile,
 		item: FileItem,
 		storage?: NotSyncedPillDecoration,
 		sharedFolder?: SharedFolder,
 	): NotSyncedPillDecoration | null {
-		if (
-			sharedFolder &&
-			sharedFolder.checkPath(file.path) &&
-			!sharedFolder.isIgnoredVaultPath(file.path) &&
-			(sharedFolder.isStorageBlockedTFile(file) ||
-				!sharedFolder.isSyncableTFile(file))
-		) {
-			const label = sharedFolder.isStorageBlockedTFile(file)
-				? "Attachment storage is required to sync this file"
-				: "Syncing this file type is disabled";
+		const state = sharedFolder
+			? notSyncedPillState(sharedFolder, file)
+			: null;
+		if (state) {
 			if (storage) {
-				storage.setLabel(label);
+				storage.setLabel(state.label, state.reason);
 				return storage;
 			}
-			return new NotSyncedPillDecoration(item.selfEl, label);
+			return new NotSyncedPillDecoration(
+				item.selfEl,
+				state.label,
+				state.reason,
+			);
+		}
+		if (storage) {
+			storage.destroy();
+		}
+		return null;
+	}
+}
+
+class CaseConflictPillDecoration implements Destroyable {
+	pill: MountedComponent;
+
+	constructor(
+		private el: HTMLElement,
+		label: string,
+		onClick?: () => void,
+	) {
+		this.el.querySelectorAll(".system3-case-conflict").forEach((el) => {
+			el.remove();
+		});
+		this.pill = mountComponent(TextPill, {
+			target: this.el,
+			props: {
+				text: "NAME CONFLICT",
+				label,
+				reason: "case-conflict",
+				kind: "case-conflict",
+				onClick,
+			},
+		});
+	}
+
+	setLabel(label: string) {
+		this.pill.set({ label });
+	}
+
+	destroy() {
+		this.pill.destroy();
+		this.el.querySelectorAll(".system3-case-conflict").forEach((el) => {
+			el.remove();
+		});
+	}
+}
+
+/** Marks files and folders whose own spelling conflicts with another shared path. */
+export class CaseConflictPillVisitor extends BaseVisitor<CaseConflictPillDecoration> {
+	/** With an explanation to open, each pill becomes the button that opens it. */
+	constructor(private explain?: ExplainCaseConflict) {
+		super();
+	}
+
+	visitFolder(
+		folder: TFolder,
+		item: FolderItem,
+		storage?: CaseConflictPillDecoration,
+		sharedFolder?: SharedFolder,
+	): CaseConflictPillDecoration | null {
+		return this.decorate(folder, item, storage, sharedFolder);
+	}
+
+	visitFile(
+		file: TFile,
+		item: FileItem,
+		storage?: CaseConflictPillDecoration,
+		sharedFolder?: SharedFolder,
+	): CaseConflictPillDecoration | null {
+		return this.decorate(file, item, storage, sharedFolder);
+	}
+
+	private decorate(
+		file: TAbstractFile,
+		item: FileItem | FolderItem,
+		storage?: CaseConflictPillDecoration,
+		sharedFolder?: SharedFolder,
+	): CaseConflictPillDecoration | null {
+		const state = sharedFolder ? caseConflictState(sharedFolder, file) : null;
+		if (state?.own) {
+			if (storage) {
+				storage.setLabel(state.label);
+				return storage;
+			}
+			const explain = this.explain;
+			const folder = sharedFolder;
+			return new CaseConflictPillDecoration(
+				item.selfEl,
+				state.label,
+				explain && folder ? () => explain(folder, file) : undefined,
+			);
 		}
 		if (storage) {
 			storage.destroy();
@@ -552,7 +695,6 @@ class NotSyncedPillVisitor extends BaseVisitor<NotSyncedPillDecoration> {
 
 class DocumentStatus implements Destroyable {
 	el: HTMLElement;
-	// eslint-disable-next-line -- Relay document model, not DOM global.
 	document?: Document;
 
 	constructor(el: HTMLElement, document: Document, doc: TFile) {
@@ -606,7 +748,7 @@ class FileStatusVisitor extends BaseVisitor<DocumentStatus> {
 				if (!(document instanceof Document)) return null;
 				if (!document) return null;
 				return storage || new DocumentStatus(item.el, document, file);
-			} catch (e) {
+			} catch {
 				// document doesn't exist yet...
 				return null;
 			}
@@ -626,9 +768,18 @@ class FileConflictDecoration implements Destroyable {
 		private el: HTMLElement,
 		private sharedFolder: SharedFolder,
 		private guid: string,
+		private onDestroyed: (decoration: FileConflictDecoration) => void,
 	) {
 		this.sharedFolder.onDestroy(() => this.destroy());
 		this.update();
+	}
+
+	matches(sharedFolder: SharedFolder, guid: string): boolean {
+		return (
+			!this.destroyed &&
+			this.sharedFolder === sharedFolder &&
+			this.guid === guid
+		);
 	}
 
 	update() {
@@ -650,10 +801,52 @@ class FileConflictDecoration implements Destroyable {
 			this.el.classList.remove("system3-conflict");
 			this.applied = false;
 		}
+		this.onDestroyed(this);
 	}
 }
 
 class FileConflictVisitor extends BaseVisitor<FileConflictDecoration> {
+	private decorationsByFolder = new WeakMap<
+		SharedFolder,
+		Map<string, FileConflictDecoration>
+	>();
+
+	private createDecoration(
+		el: HTMLElement,
+		sharedFolder: SharedFolder,
+		guid: string,
+	): FileConflictDecoration {
+		const decoration = new FileConflictDecoration(
+			el,
+			sharedFolder,
+			guid,
+			(destroyed) => {
+				const decorations = this.decorationsByFolder.get(sharedFolder);
+				if (decorations?.get(guid) === destroyed) {
+					decorations.delete(guid);
+					if (decorations.size === 0) {
+						this.decorationsByFolder.delete(sharedFolder);
+					}
+				}
+			},
+		);
+		let decorations = this.decorationsByFolder.get(sharedFolder);
+		if (!decorations) {
+			decorations = new Map();
+			this.decorationsByFolder.set(sharedFolder, decorations);
+		}
+		decorations.set(guid, decoration);
+		return decoration;
+	}
+
+	refresh(sharedFolder: SharedFolder, guids: ReadonlySet<string>): void {
+		const decorations = this.decorationsByFolder.get(sharedFolder);
+		if (!decorations) return;
+		for (const guid of guids) {
+			decorations.get(guid)?.update();
+		}
+	}
+
 	visitFile(
 		file: TFile,
 		item: FileItem,
@@ -673,11 +866,14 @@ class FileConflictVisitor extends BaseVisitor<FileConflictDecoration> {
 					return null;
 				}
 				if (storage) {
-					storage.update();
-					return storage;
+					if (storage.matches(sharedFolder, guid)) {
+						storage.update();
+						return storage;
+					}
+					storage.destroy();
 				}
-				return new FileConflictDecoration(item.selfEl, sharedFolder, guid);
-			} catch (e) {
+				return this.createDecoration(item.selfEl, sharedFolder, guid);
+			} catch {
 				if (storage) storage.destroy();
 				return null;
 			}
@@ -692,6 +888,8 @@ class FileExplorerWalker {
 	sharedFolders: SharedFolders;
 	visitors: FileSystemVisitor<Destroyable>[];
 	storage: Map<FileSystemVisitor<Destroyable>, Map<TreeNode, Destroyable>>;
+	private conflictVisitor: FileConflictVisitor | null;
+	private queueWatcherVisitor: QueueWatcherVisitor | null;
 
 	constructor(
 		fileExplorer: WorkspaceLeaf,
@@ -701,6 +899,16 @@ class FileExplorerWalker {
 		this.fileExplorer = fileExplorer;
 		this.sharedFolders = sharedFolders;
 		this.visitors = visitors;
+		this.conflictVisitor =
+			this.visitors.find(
+				(visitor): visitor is FileConflictVisitor =>
+					visitor instanceof FileConflictVisitor,
+			) ?? null;
+		this.queueWatcherVisitor =
+			this.visitors.find(
+				(visitor): visitor is QueueWatcherVisitor =>
+					visitor instanceof QueueWatcherVisitor,
+			) ?? null;
 
 		this.storage = new Map<
 			FileSystemVisitor<Destroyable>,
@@ -714,9 +922,12 @@ class FileExplorerWalker {
 	private _getFileExplorerItem(path: string) {
 		// XXX this is a private API
 		try {
-			//@ts-expect-error this is a private API
-			return this.fileExplorer.view.fileItems[path];
-		} catch (e) {
+			return (
+				this.fileExplorer.view as unknown as {
+					fileItems: Record<string, unknown>;
+				}
+			).fileItems[path];
+		} catch {
 			return null;
 		}
 	}
@@ -797,12 +1008,25 @@ class FileExplorerWalker {
 		});
 	}
 
+	refreshConflicts(
+		sharedFolder: SharedFolder,
+		guids: ReadonlySet<string>,
+	): void {
+		this.conflictVisitor?.refresh(sharedFolder, guids);
+	}
+
+	refreshQueueItems(paths: ReadonlySet<string>): void {
+		this.queueWatcherVisitor?.refresh(paths);
+	}
+
 	destroy() {
 		this.storage.forEach((store) => {
 			store.forEach((item) => {
 				item.destroy();
 			});
 		});
+		this.conflictVisitor = null;
+		this.queueWatcherVisitor = null;
 	}
 }
 
@@ -811,6 +1035,7 @@ export class FolderNavigationDecorations {
 	workspace: Workspace;
 	sharedFolders: SharedFolders;
 	backgroundSync: BackgroundSync;
+	private warn = curryLog("[FolderNav]", "warn");
 	offLayoutChange: () => void;
 	treeState: Map<WorkspaceLeaf, FileExplorerWalker>;
 	layoutReady: boolean = false;
@@ -838,6 +1063,7 @@ export class FolderNavigationDecorations {
 	 * each folder once over its lifetime.
 	 */
 	private subscribedFolders = new WeakSet<SharedFolder>();
+	private folderPaths = new Map<SharedFolder, string>();
 
 	/**
 	 * Separate dedup for the `fset.on` subscription, which is gated by
@@ -849,11 +1075,35 @@ export class FolderNavigationDecorations {
 	 */
 	private subscribedFolderFsets = new WeakSet<SharedFolder>();
 
+	/**
+	 * Quick refresh requests share one animation frame. Folder-specific requests
+	 * are unioned; an unscoped request subsumes every folder-specific request.
+	 */
+	private quickRefreshScheduled = false;
+	private quickRefreshFrame: number | null = null;
+	private pendingQuickRefreshAll = false;
+	private pendingQuickRefreshFolders = new Set<SharedFolder>();
+	private pendingTreeRefreshPaths = new Set<string>();
+	private pendingQueueItemPaths = new Set<string>();
+	private activeSyncSnapshot = new Set<QueueItem>();
+	private activeDownloadSnapshot = new Set<QueueItem>();
+
+	/**
+	 * Changed GUIDs accumulated from sync-status change deliveries, drained
+	 * by the next quick-refresh flush. MergeManager replaces a status object
+	 * only after its semantic equality check fails, so every delivered key
+	 * is a meaningful change.
+	 */
+	private pendingSyncStatusGuids = new Map<SharedFolder, Set<string>>();
+	private destroyed = false;
+
 	constructor(
 		vault: Vault,
 		workspace: Workspace,
 		sharedFolders: SharedFolders,
 		backgroundSync: BackgroundSync,
+		private explainCaseConflict?: ExplainCaseConflict,
+		private openUploadSettings?: (file: SyncFile) => void,
 	) {
 		this.vault = vault;
 		this.workspace = workspace;
@@ -866,9 +1116,12 @@ export class FolderNavigationDecorations {
 		});
 
 		this.globalSubs.push(
-			backgroundSync.activeSync.subscribe(() => this.quickRefresh()),
-			backgroundSync.activeDownloads.subscribe(() => this.quickRefresh()),
-			backgroundSync.syncGroups.subscribe(() => this.quickRefresh()),
+			backgroundSync.activeSync.subscribe((items) =>
+				this.queueItemsChanged("sync", items),
+			),
+			backgroundSync.activeDownloads.subscribe((items) =>
+				this.queueItemsChanged("download", items),
+			),
 		);
 
 		// Subscribe to the SharedFolders set. On every notification,
@@ -877,16 +1130,23 @@ export class FolderNavigationDecorations {
 		// via `folder.onDestroy(...)` — SharedFolder runs its own
 		// unsubscribe queue at the top of destroy(), so external
 		// subscriptions are released before any internal observable
-		// is torn down. No per-folder diff loop needed here.
+		// is torn down.
 		//
-		// Behavior contract (matches the pre-refactor structure):
-		//   - whenReady().then(refresh) fires on every notification
-		//   - fset.on has its own dedup gated by the feature flag so
-		//     a mid-session flag flip can attach it late
-		//   - the other folder-level refresh subs are dedup'd per folder
-		//     (the pre-refactor code leaked
-		//     them on every notification — that was the teardown bug)
+		// Registration changes repaint only the affected subtrees. Keep old
+		// paths so removal and rename can clear decorations without rescanning
+		// every other shared folder.
 		this.rootSub = this.sharedFolders.subscribe(() => {
+			const folderPaths = new Map<SharedFolder, string>();
+			this.sharedFolders.forEach((folder) => {
+				folderPaths.set(folder, folder.path);
+				if (this.folderPaths.get(folder) !== folder.path) {
+					this.refreshTreePath(folder.path);
+				}
+			});
+			for (const [folder, path] of this.folderPaths) {
+				if (folderPaths.get(folder) !== path) this.refreshTreePath(path);
+			}
+			this.folderPaths = folderPaths;
 			this.sharedFolders.forEach((folder) => {
 				withAnyOf([flag.enableDocumentStatus], () => {
 					if (!this.subscribedFolderFsets.has(folder)) {
@@ -901,29 +1161,48 @@ export class FolderNavigationDecorations {
 					}
 				});
 
-				// Refresh once the folder finishes its own load so we
-				// paint decorations as soon as data is available. This
-				// intentionally runs on every notification — matches
-				// the pre-refactor behavior (the .then handler is
-				// attached to the same cached promise each time, so
-				// after resolution every repeat handler fires once).
-				folder.whenReady().then(() => this.refresh());
-
 				if (this.subscribedFolders.has(folder)) return;
 				this.subscribedFolders.add(folder);
 
+				// Observe readiness once per registration. Established folders
+				// must not enqueue another repaint when a different folder is added.
+				folder.whenReady()
+					.then(() => {
+						if (!folder.destroyed) this.quickRefresh(folder);
+					})
+					.catch((error) => {
+						if (!isDestroyedError(error)) {
+							this.warn("folder ready failed", error);
+						}
+						if (!folder.destroyed) this.quickRefresh(folder);
+					});
+
 				folder.onDestroy(
-					folder.syncSettingsManager.subscribe(() => this.quickRefresh()),
+					folder.syncSettingsManager.subscribe(() =>
+						this.quickRefresh(folder),
+					),
 				);
-				folder.onDestroy(folder.subscribe(this, () => this.quickRefresh()));
 				folder.onDestroy(
-					folder.syncStore.subscribe(() => this.quickRefresh()),
+					folder.subscribe(this, () => this.quickRefresh(folder)),
 				);
 				folder.onDestroy(
-					folder.mergeManager.syncStatus.subscribe(() => this.quickRefresh()),
+					folder.syncStore.subscribe(() => this.quickRefresh(folder)),
+				);
+				folder.onDestroy(
+					folder.subscribeToPermissionChanges(() =>
+						this.quickRefresh(folder),
+					),
+				);
+				folder.onDestroy(
+					folder.heldCasePaths.subscribe(() => this.quickRefresh(folder)),
+				);
+				folder.onDestroy(
+					folder.mergeManager.syncStatus.subscribeChanges(
+						(_statuses, changed) =>
+							this.syncStatusChanged(folder, changed),
+					),
 				);
 			});
-			this.refresh();
 		});
 
 		this.offLayoutChange = (() => {
@@ -949,8 +1228,9 @@ export class FolderNavigationDecorations {
 				),
 			);
 		});
-		visitors.push(new FilePillVisitor());
+		visitors.push(new FilePillVisitor(this.openUploadSettings));
 		visitors.push(new NotSyncedPillVisitor());
+		visitors.push(new CaseConflictPillVisitor(this.explainCaseConflict));
 		visitors.push(new FileConflictVisitor());
 		return visitors;
 	}
@@ -970,11 +1250,117 @@ export class FolderNavigationDecorations {
 		return fileExplorers;
 	}
 
-	quickRefresh() {
-		if (!this.layoutReady) return;
+	private syncStatusChanged(
+		folder: SharedFolder,
+		changed: ReadonlySet<string>,
+	): void {
+		// Before layout-ready the full refresh() paints everything anyway.
+		if (!this.layoutReady || changed.size === 0) return;
+		let pending = this.pendingSyncStatusGuids.get(folder);
+		if (!pending) {
+			pending = new Set();
+			this.pendingSyncStatusGuids.set(folder, pending);
+		}
+		for (const guid of changed) {
+			pending.add(guid);
+		}
+		this.scheduleQuickRefresh();
+	}
+
+	private scheduleQuickRefresh(): void {
+		if (this.quickRefreshScheduled || this.destroyed) return;
+		this.quickRefreshScheduled = true;
+		this.quickRefreshFrame = window.requestAnimationFrame(() => {
+			this.quickRefreshFrame = null;
+			this.quickRefreshScheduled = false;
+			if (this.destroyed) return;
+			this.flushQuickRefresh();
+		});
+	}
+
+	private queueItemsChanged(
+		kind: "sync" | "download",
+		items: ObservableSet<QueueItem>,
+	): void {
+		const current = new Set(items.items());
+		const previous =
+			kind === "sync" ? this.activeSyncSnapshot : this.activeDownloadSnapshot;
+		for (const path of changedQueueItemPaths(previous, current)) {
+			this.pendingQueueItemPaths.add(path);
+		}
+		if (kind === "sync") this.activeSyncSnapshot = current;
+		else this.activeDownloadSnapshot = current;
+		if (this.layoutReady && this.pendingQueueItemPaths.size > 0) {
+			this.scheduleQuickRefresh();
+		}
+	}
+
+	quickRefresh(folder?: SharedFolder): void {
+		if (!this.layoutReady || this.destroyed) return;
+		if (folder) {
+			if (!this.pendingQuickRefreshAll) {
+				this.pendingQuickRefreshFolders.add(folder);
+			}
+		} else {
+			this.pendingQuickRefreshAll = true;
+			this.pendingQuickRefreshFolders.clear();
+		}
+		this.scheduleQuickRefresh();
+	}
+
+	private refreshTreePath(path: string): void {
+		if (!this.layoutReady || this.destroyed) return;
+		this.pendingTreeRefreshPaths.add(path);
+		this.scheduleQuickRefresh();
+	}
+
+	/** Repaint a newly created row even when folder membership stays unchanged. */
+	fileCreated(folder: SharedFolder): void {
+		this.quickRefresh(folder);
+	}
+
+	private flushQuickRefresh(): void {
+		if (!this.layoutReady || this.destroyed) return;
 		const t0 = performance.now();
+		const refreshAll = this.pendingQuickRefreshAll;
+		const refreshFolders = new Set(this.pendingQuickRefreshFolders);
+		const refreshPaths = new Set(this.pendingTreeRefreshPaths);
+		this.pendingTreeRefreshPaths.clear();
+		const queueItemPaths = new Set(this.pendingQueueItemPaths);
+		this.pendingQuickRefreshAll = false;
+		this.pendingQuickRefreshFolders.clear();
+		this.pendingQueueItemPaths.clear();
+
+		const changedStatuses = new Map<SharedFolder, Set<string>>();
+		for (const [folder, guids] of this.pendingSyncStatusGuids) {
+			if (!folder.destroyed && guids.size > 0) {
+				changedStatuses.set(folder, guids);
+			}
+		}
+		this.pendingSyncStatusGuids = new Map();
+
+		if (
+			!refreshAll &&
+			refreshFolders.size === 0 &&
+			refreshPaths.size === 0 &&
+			changedStatuses.size === 0 &&
+			queueItemPaths.size === 0
+		) {
+			return;
+		}
+
 		const fileExplorers = this.getFileExplorers();
-		const sharedFolders = this.sharedFolders.map((folder) => folder.path);
+		const folders = refreshAll
+			? this.sharedFolders.items()
+			: [...refreshFolders];
+		for (const folder of folders) {
+			if (!folder.destroyed) refreshPaths.add(folder.path);
+		}
+		// An ancestor walk already covers its nested registrations.
+		const paths = [...refreshPaths];
+		const roots = paths.filter((path) =>
+			!paths.some((other) => other !== path && path.startsWith(other + "/")),
+		);
 		for (const fileExplorer of fileExplorers) {
 			const walker =
 				this.treeState.get(fileExplorer) ||
@@ -984,19 +1370,30 @@ export class FolderNavigationDecorations {
 					this.makeVisitors(),
 				);
 			this.treeState.set(fileExplorer, walker);
-			for (const sharedFolderPath of sharedFolders) {
-				const sharedFolder = this.vault.getAbstractFileByPath(sharedFolderPath);
-				if (sharedFolder instanceof TFolder) {
-					walker.walk(sharedFolder);
+			for (const path of roots) {
+				const root = this.vault.getAbstractFileByPath(path);
+				if (root instanceof TFolder) {
+					walker.walk(root, this.sharedFolders.lookup(path) ?? undefined);
 				}
 			}
+			for (const [folder, guids] of changedStatuses) {
+				if (!refreshAll && !refreshFolders.has(folder)) {
+					walker.refreshConflicts(folder, guids);
+				}
+			}
+			walker.refreshQueueItems(queueItemPaths);
 		}
 		metrics.observeFoldernavRefresh("quick", (performance.now() - t0) / 1000);
 	}
 
 	refresh() {
-		if (!this.layoutReady) return;
+		if (!this.layoutReady || this.destroyed) return;
 		const t0 = performance.now();
+		this.pendingQuickRefreshAll = false;
+		this.pendingQuickRefreshFolders.clear();
+		this.pendingTreeRefreshPaths.clear();
+		this.pendingSyncStatusGuids.clear();
+		this.pendingQueueItemPaths.clear();
 		const fileExplorers = this.getFileExplorers();
 		for (const fileExplorer of fileExplorers) {
 			const walker =
@@ -1016,6 +1413,17 @@ export class FolderNavigationDecorations {
 	}
 
 	destroy() {
+		this.destroyed = true;
+		this.pendingQuickRefreshAll = false;
+		this.pendingQuickRefreshFolders.clear();
+		this.pendingTreeRefreshPaths.clear();
+		this.pendingSyncStatusGuids.clear();
+		this.pendingQueueItemPaths.clear();
+		if (this.quickRefreshFrame !== null) {
+			window.cancelAnimationFrame(this.quickRefreshFrame);
+			this.quickRefreshFrame = null;
+		}
+
 		// Release the root SharedFolders subscription first so no further
 		// folder-add notifications can arrive while we're tearing down.
 		this.rootSub?.();
@@ -1033,16 +1441,17 @@ export class FolderNavigationDecorations {
 
 		this.treeState.forEach((walker) => walker.destroy());
 		this.treeState.clear();
+		this.folderPaths.clear();
 		this.offLayoutChange();
-		this.offLayoutChange = null as any;
+		this.offLayoutChange = null as unknown as typeof this.offLayoutChange;
 
-		this.vault = null as any;
-		this.workspace = null as any;
-		this.sharedFolders = null as any;
-		this.backgroundSync = null as any;
-		this.treeState = null as any;
-		this.globalSubs = null as any;
-		this.subscribedFolders = null as any;
-		this.subscribedFolderFsets = null as any;
+		this.vault = null as unknown as typeof this.vault;
+		this.workspace = null as unknown as typeof this.workspace;
+		this.sharedFolders = null as unknown as typeof this.sharedFolders;
+		this.backgroundSync = null as unknown as typeof this.backgroundSync;
+		this.treeState = null as unknown as typeof this.treeState;
+		this.globalSubs = null as unknown as typeof this.globalSubs;
+		this.subscribedFolders = null as unknown as typeof this.subscribedFolders;
+		this.subscribedFolderFsets = null as unknown as typeof this.subscribedFolderFsets;
 	}
 }

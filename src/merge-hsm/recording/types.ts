@@ -12,6 +12,7 @@ import type * as Y from 'yjs';
 import type {
   MergeState,
   MergeEvent,
+  CM6ChangeEvent,
   MergeEffect,
   StatePath,
   SyncStatus,
@@ -93,7 +94,6 @@ export interface HSMRecording {
   endedAt: string;
 
   /** Document info */
-  // eslint-disable-next-line -- Relay document model, not DOM global.
   document: {
     guid: string;
     path: string;
@@ -116,7 +116,7 @@ export interface HSMRecording {
  * Metadata about the recording context.
  */
 export interface RecordingMetadata {
-  /** Source of recording (e.g., 'e2e-test', 'manual', 'shadow-mode') */
+  /** Source of recording (e.g., 'manual' or 'shadow-mode') */
   source: 'e2e-test' | 'integration-test' | 'unit-test' | 'manual' | 'shadow-mode';
 
   /** Test name if from a test */
@@ -143,27 +143,30 @@ export interface RecordingMetadata {
 export type SerializableEvent =
   | { type: 'LOAD'; guid: string }
   | { type: 'UNLOAD' }
-  | { type: 'ACQUIRE_LOCK' }
+  | { type: 'ACQUIRE_LOCK'; accessMode?: 'write' | 'read' }
   | { type: 'RELEASE_LOCK' }
   | { type: 'DISK_CHANGED'; contents: string; mtime: number; hash: string }
   | { type: 'DISK_METADATA_CHANGED'; mtime: number; hash?: string }
   | { type: 'REMOTE_UPDATE'; update: string; affectsText?: boolean } // update is base64
   | { type: 'SAVE_COMPLETE'; mtime: number; hash: string }
-  | { type: 'CM6_CHANGE'; changes: Array<{ from: number; to: number; insert: string }>; docText: string }
+  | CM6ChangeEvent
   | { type: 'PROVIDER_SYNCED' }
   | { type: 'CONNECTED' }
   | { type: 'DISCONNECTED' }
-  | { type: 'RESOLVE'; contents: string }
-  | { type: 'RESOLVE_HUNK'; hunkId: string; resolution: 'ours' | 'theirs' | 'both' | 'neither' }
+  | { type: 'RESOLVE'; conflictId?: string; contents: string }
+  | { type: 'DECIDE_BLOCK'; blockId: string; decision: 'ours' | 'theirs' | 'both' | 'neither' }
   | { type: 'DISMISS_CONFLICT' }
   | { type: 'OPEN_DIFF_VIEW' }
   | { type: 'CANCEL' }
+  | { type: 'DEMOTE_TO_READ' }
+  | { type: 'PROMOTE_TO_WRITE' }
+  | { type: 'DISCARD_LOCAL_FORK' }
   | {
       type: 'PERSISTENCE_LOADED';
       lca: SerializableLCA | null;
       disk?: { hash: string; mtime: number } | null;
+      observedDisk?: { mtime: number; hash?: string } | null;
       localSnapshot?: string | null;
-      localStateVector?: string | null;
       deferredConflict?: {
         diskHash: string;
         localHash: string;
@@ -171,7 +174,7 @@ export type SerializableEvent =
     }
   | { type: 'PERSISTENCE_SYNCED'; hasContent: boolean }
   | { type: 'MERGE_SUCCESS'; newLCA: SerializableLCA }
-  | { type: 'MERGE_CONFLICT'; base: string; ours: string; theirs: string }
+  | { type: 'MERGE_CONFLICT'; situation: 'both-edited' | 'no-baseline' | 'drift' | 'merge-failed'; base: string | null; ours: { source: 'editor' | 'file' | 'record' | 'remote'; text: string }; theirs: { source: 'editor' | 'file' | 'record' | 'remote'; text: string } }
   | { type: 'REMOTE_DOC_UPDATED' }
   | { type: 'ERROR'; error: string } // error message
   | { type: 'IDLE_MERGE_COMPLETE'; success: true; source: string; newLCA: SerializableLCA }
@@ -183,10 +186,11 @@ export type SerializableEvent =
 export type SerializableEffect =
   | { type: 'DISPATCH_CM6'; changes: Array<{ from: number; to: number; insert: string }> }
   | { type: 'SET_CM6'; targetView: string; text: string }
-  | { type: 'WRITE_DISK'; guid: string; contents: string }
+  | { type: 'WRITE_DISK'; guid: string; contents: string; readerRepair?: true; hash?: string; mtime?: number }
   | { type: 'PERSIST_STATE'; guid: string; state: SerializablePersistedState }
   | { type: 'SYNC_TO_REMOTE'; update: string } // base64
-  | { type: 'STATUS_CHANGED'; guid: string; status: SerializableSyncStatus };
+  | { type: 'STATUS_CHANGED'; guid: string; status: SerializableSyncStatus }
+  | { type: 'READER_EDIT_OVERWRITTEN'; guid: string; path: string; contentHash: string; source?: 'disk' | 'editor' };
 
 /**
  * Serializable LCA state.
@@ -195,8 +199,7 @@ export interface SerializableLCA {
   contents: string;
   hash: string;
   mtime: number;
-  snapshot?: string; // base64
-  stateVector?: string; // base64
+  snapshot: string; // base64
 }
 
 /**
@@ -205,10 +208,10 @@ export interface SerializableLCA {
 export interface SerializablePersistedState {
   guid: string;
   path: string;
-  lca: SerializableLCA | null;
+  /** Mirrors the persisted record: legacy records may lack the snapshot. */
+  lca: (Omit<SerializableLCA, 'snapshot'> & { snapshot?: string }) | null;
   disk: MergeMetadata | null;
   localSnapshot?: string | null; // base64
-  localStateVector?: string | null; // base64
   lastStatePath: StatePath;
   deferredConflict?: { diskHash: string; localHash: string };
   persistedAt: number;
@@ -221,8 +224,8 @@ export interface SerializableSyncStatus {
   guid: string;
   status: 'synced' | 'pending' | 'conflict' | 'error';
   diskMtime: number;
-  localStateVector: string; // base64
-  remoteStateVector: string; // base64
+  localSnapshot: string; // base64
+  remoteSnapshot: string; // base64
 }
 
 // =============================================================================

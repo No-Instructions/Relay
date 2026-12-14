@@ -1,16 +1,19 @@
 import { App, Modal } from "obsidian";
-import type { RemoteSharedFolder, Role } from "src/Relay";
-import type { RelayManager } from "src/RelayManager";
+import type { RemoteSharedFolder } from "src/Relay";
+import type { FolderRoleGrant, RelayManager } from "src/RelayManager";
 import UserSelectModalContent from "../components/UserSelectModalContent.svelte";
+import { mountComponent, type MountedComponent } from "./svelteHost.svelte";
 
 export class UserSelectModal extends Modal {
-	private component?: UserSelectModalContent;
+	private component?: MountedComponent;
 
 	constructor(
 		app: App,
 		private relayManager: RelayManager,
 		private folder: RemoteSharedFolder,
-		private onAdd: (userIds: string[], role: Role) => Promise<void>,
+		private onAdd: (
+			grants: FolderRoleGrant[],
+		) => Promise<void>,
 		private preSelectedUserIds?: string[],
 	) {
 		super(app);
@@ -19,14 +22,14 @@ export class UserSelectModal extends Modal {
 	onOpen() {
 		const { contentEl } = this;
 
-		this.component = new UserSelectModalContent({
+		this.component = mountComponent(UserSelectModalContent, {
 			target: contentEl,
 			props: {
 				relayManager: this.relayManager,
 				folder: this.folder,
 				preSelectedUserIds: this.preSelectedUserIds,
-				onAdd: async (userIds: string[], role: Role) => {
-					await this.onAdd(userIds, role);
+				onAdd: async (grants: FolderRoleGrant[]) => {
+					await this.onAdd(grants);
 					this.close();
 				},
 			},
@@ -36,6 +39,6 @@ export class UserSelectModal extends Modal {
 	onClose() {
 		const { contentEl } = this;
 		contentEl.empty();
-		this.component?.$destroy();
+		this.component?.destroy();
 	}
 }

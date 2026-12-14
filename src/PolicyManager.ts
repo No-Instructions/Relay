@@ -1,7 +1,14 @@
-import type { Permission, Resource } from "./Relay";
-import type { RelayManager } from "./RelayManager";
+import type {
+	FolderRole,
+	Permission,
+	Relay,
+	RelayRole,
+	RemoteSharedFolder,
+	Resource,
+	StorageQuota,
+} from "./Relay";
+import type { RelayManager, RelayCollectionMap } from "./RelayManager";
 import { Observable } from "./observable/Observable";
-import type { ObservableMap } from "./observable/ObservableMap";
 import type { Readable } from "svelte/store";
 
 /**
@@ -11,7 +18,7 @@ export interface AuthorizationRequest {
 	principal: string; // User ID
 	action: string; // What action to perform
 	resource: Resource; // Resource identifier (["relay", id])
-	context?: Record<string, any>; // Additional context (file size, etc.)
+	context?: Record<string, unknown>; // Additional context (file size, etc.)
 }
 
 /**
@@ -50,7 +57,7 @@ export interface PolicyDefinition {
 	 */
 	dependencies: Record<
 		string,
-		(item: any, request: AuthorizationRequest) => boolean
+		(item: never, request: AuthorizationRequest) => boolean
 	>;
 
 	/**
@@ -77,7 +84,7 @@ export class ObservablePermission
 
 	constructor(
 		private evaluate: () => boolean,
-		dependencies: ObservableMap<any, any>[],
+		dependencies: { on(listener: () => void): () => void }[],
 	) {
 		super();
 		this.currentValue = this.evaluate();
@@ -147,7 +154,7 @@ export interface IPolicyManager {
 		principal: string,
 		permission: Permission,
 		resource: Resource,
-		context?: Record<string, any>,
+		context?: Record<string, unknown>,
 	): ObservablePermission;
 
 	/**
@@ -199,7 +206,7 @@ export class PolicyManager implements IPolicyManager {
 					principal: request.principal,
 				},
 			};
-		} catch (error) {
+		} catch {
 			return {
 				allowed: false,
 				policy: policyKey,
@@ -216,7 +223,7 @@ export class PolicyManager implements IPolicyManager {
 		principal: string,
 		permission: Permission,
 		resource: Resource,
-		context?: Record<string, any>,
+		context?: Record<string, unknown>,
 	): ObservablePermission {
 		const resourceType = this.getResourceType(resource);
 		const action = permission[1];
@@ -260,11 +267,11 @@ export class PolicyManager implements IPolicyManager {
 	private getFilteredCollections(
 		dependencies: Record<
 			string,
-			(item: any, request: AuthorizationRequest) => boolean
+			(item: never, request: AuthorizationRequest) => boolean
 		>,
 		request: AuthorizationRequest,
-	): ObservableMap<any, any>[] {
-		const collections: ObservableMap<any, any>[] = [];
+	): RelayCollectionMap[] {
+		const collections: RelayCollectionMap[] = [];
 
 		for (const collectionKey of Object.keys(dependencies)) {
 			const collection =
@@ -283,12 +290,12 @@ export class PolicyManager implements IPolicyManager {
 			permission: ["folder", "delete"],
 			description: "Delete a shared folder",
 			dependencies: {
-				folder_roles: (role, request) =>
+				folder_roles: (role: FolderRole, request) =>
 					!!(
 						role.sharedFolderId === this.getResourceId(request.resource) &&
 						role.userId === request.principal
 					),
-				relay_roles: (role, request) => {
+				relay_roles: (role: RelayRole, request) => {
 					const folder = this.relayManager.remoteFolders.get(
 						this.getResourceId(request.resource),
 					);
@@ -298,7 +305,7 @@ export class PolicyManager implements IPolicyManager {
 						role.userId === request.principal
 					);
 				},
-				shared_folders: (folder, request) =>
+				shared_folders: (folder: RemoteSharedFolder, request) =>
 					!!(folder.id === this.getResourceId(request.resource)),
 			},
 			evaluate: this.evaluateFolderDelete.bind(this),
@@ -308,12 +315,12 @@ export class PolicyManager implements IPolicyManager {
 			permission: ["folder", "rename"],
 			description: "Rename a shared folder",
 			dependencies: {
-				folder_roles: (role, request) =>
+				folder_roles: (role: FolderRole, request) =>
 					!!(
 						role.sharedFolderId === this.getResourceId(request.resource) &&
 						role.userId === request.principal
 					),
-				relay_roles: (role, request) => {
+				relay_roles: (role: RelayRole, request) => {
 					const folder = this.relayManager.remoteFolders.get(
 						this.getResourceId(request.resource),
 					);
@@ -323,7 +330,7 @@ export class PolicyManager implements IPolicyManager {
 						role.userId === request.principal
 					);
 				},
-				shared_folders: (folder, request) =>
+				shared_folders: (folder: RemoteSharedFolder, request) =>
 					!!(folder.id === this.getResourceId(request.resource)),
 			},
 			evaluate: this.evaluateFolderRename.bind(this),
@@ -333,15 +340,15 @@ export class PolicyManager implements IPolicyManager {
 			permission: ["folder", "read_content"],
 			description: "Read folder contents and add to vault",
 			dependencies: {
-				folder_roles: (role, request) =>
+				folder_roles: (role: FolderRole, request) =>
 					role.sharedFolderId === this.getResourceId(request.resource),
-				relay_roles: (role, request) => {
+				relay_roles: (role: RelayRole, request) => {
 					const folder = this.relayManager.remoteFolders.get(
 						this.getResourceId(request.resource),
 					);
 					return !!(folder && role.relayId === folder.relayId);
 				},
-				shared_folders: (folder, request) =>
+				shared_folders: (folder: RemoteSharedFolder, request) =>
 					!!(folder.id === this.getResourceId(request.resource)),
 			},
 			evaluate: this.evaluateFolderRead.bind(this),
@@ -351,15 +358,15 @@ export class PolicyManager implements IPolicyManager {
 			permission: ["folder", "edit_content"],
 			description: "Edit notes in folder",
 			dependencies: {
-				folder_roles: (role, request) =>
+				folder_roles: (role: FolderRole, request) =>
 					role.sharedFolderId === this.getResourceId(request.resource),
-				relay_roles: (role, request) => {
+				relay_roles: (role: RelayRole, request) => {
 					const folder = this.relayManager.remoteFolders.get(
 						this.getResourceId(request.resource),
 					);
 					return !!(folder && role.relayId === folder.relayId);
 				},
-				shared_folders: (folder, request) =>
+				shared_folders: (folder: RemoteSharedFolder, request) =>
 					!!(folder.id === this.getResourceId(request.resource)),
 			},
 			evaluate: this.evaluateFolderWrite.bind(this),
@@ -369,23 +376,23 @@ export class PolicyManager implements IPolicyManager {
 			permission: ["folder", "upload"],
 			description: "Upload attachments to folder",
 			dependencies: {
-				folder_roles: (role, request) =>
+				folder_roles: (role: FolderRole, request) =>
 					role.sharedFolderId === this.getResourceId(request.resource),
-				relay_roles: (role, request) => {
+				relay_roles: (role: RelayRole, request) => {
 					const folder = this.relayManager.remoteFolders.get(
 						this.getResourceId(request.resource),
 					);
 					return !!(folder && role.relayId === folder.relayId);
 				},
-				shared_folders: (folder, request) =>
+				shared_folders: (folder: RemoteSharedFolder, request) =>
 					!!(folder.id === this.getResourceId(request.resource)),
-				relays: (relay, request) => {
+				relays: (relay: Relay, request) => {
 					const folder = this.relayManager.remoteFolders.get(
 						this.getResourceId(request.resource),
 					);
 					return !!(folder && relay.id === folder.relayId);
 				},
-				storage_quotas: (quota, request) => {
+				storage_quotas: (quota: StorageQuota, request) => {
 					const folder = this.relayManager.remoteFolders.get(
 						this.getResourceId(request.resource),
 					);
@@ -400,15 +407,15 @@ export class PolicyManager implements IPolicyManager {
 			permission: ["folder", "download"],
 			description: "Download attachments from folder",
 			dependencies: {
-				folder_roles: (role, request) =>
+				folder_roles: (role: FolderRole, request) =>
 					role.sharedFolderId === this.getResourceId(request.resource),
-				relay_roles: (role, request) => {
+				relay_roles: (role: RelayRole, request) => {
 					const folder = this.relayManager.remoteFolders.get(
 						this.getResourceId(request.resource),
 					);
 					return !!(folder && role.relayId === folder.relayId);
 				},
-				shared_folders: (folder, request) =>
+				shared_folders: (folder: RemoteSharedFolder, request) =>
 					!!(folder.id === this.getResourceId(request.resource)),
 			},
 			evaluate: this.evaluateFolderDownload.bind(this),
@@ -418,15 +425,15 @@ export class PolicyManager implements IPolicyManager {
 			permission: ["folder", "manage_files"],
 			description: "Add/remove/rename files in folder",
 			dependencies: {
-				folder_roles: (role, request) =>
+				folder_roles: (role: FolderRole, request) =>
 					role.sharedFolderId === this.getResourceId(request.resource),
-				relay_roles: (role, request) => {
+				relay_roles: (role: RelayRole, request) => {
 					const folder = this.relayManager.remoteFolders.get(
 						this.getResourceId(request.resource),
 					);
 					return !!(folder && role.relayId === folder.relayId);
 				},
-				shared_folders: (folder, request) =>
+				shared_folders: (folder: RemoteSharedFolder, request) =>
 					!!(folder.id === this.getResourceId(request.resource)),
 			},
 			evaluate: this.evaluateFolderManageFiles.bind(this),
@@ -434,10 +441,23 @@ export class PolicyManager implements IPolicyManager {
 
 		// Relay Management Policies
 		this.registerPolicy({
+			permission: ["relay", "create_folder"],
+			description: "Share a new folder on a relay",
+			dependencies: {
+				relay_roles: (role: RelayRole, request) =>
+					role.relayId === this.getResourceId(request.resource) &&
+					role.userId === request.principal,
+			},
+			evaluate: (request) => this.hasRelayRole(
+				request.principal, this.getResourceId(request.resource), ["Owner", "Member"],
+			),
+		});
+
+		this.registerPolicy({
 			permission: ["relay", "delete"],
 			description: "Delete a relay server",
 			dependencies: {
-				relay_roles: (role, request) =>
+				relay_roles: (role: RelayRole, request) =>
 					!!(
 						role.relayId === this.getResourceId(request.resource) &&
 						role.userId === request.principal
@@ -450,7 +470,7 @@ export class PolicyManager implements IPolicyManager {
 			permission: ["relay", "rename"],
 			description: "Rename a relay server",
 			dependencies: {
-				relay_roles: (role, request) =>
+				relay_roles: (role: RelayRole, request) =>
 					!!(
 						role.relayId === this.getResourceId(request.resource) &&
 						role.userId === request.principal
@@ -463,7 +483,7 @@ export class PolicyManager implements IPolicyManager {
 			permission: ["relay", "manage_users"],
 			description: "Manage users in relay server (add/remove/change roles)",
 			dependencies: {
-				relay_roles: (role, request) =>
+				relay_roles: (role: RelayRole, request) =>
 					!!(
 						role.relayId === this.getResourceId(request.resource) &&
 						role.userId === request.principal
@@ -477,7 +497,7 @@ export class PolicyManager implements IPolicyManager {
 			description:
 				"Manage relay share keys (enable/disable sharing, rotate keys)",
 			dependencies: {
-				relay_roles: (role, request) =>
+				relay_roles: (role: RelayRole, request) =>
 					!!(
 						role.relayId === this.getResourceId(request.resource) &&
 						role.userId === request.principal
@@ -490,7 +510,7 @@ export class PolicyManager implements IPolicyManager {
 			permission: ["subscription", "manage"],
 			description: "Manage relay subscriptions and plans",
 			dependencies: {
-				relay_roles: (role, request) =>
+				relay_roles: (role: RelayRole, request) =>
 					!!(
 						role.relayId === this.getResourceId(request.resource) &&
 						role.userId === request.principal
@@ -503,12 +523,12 @@ export class PolicyManager implements IPolicyManager {
 			permission: ["folder", "manage_users"],
 			description: "Manage users in folder (add/remove/change roles)",
 			dependencies: {
-				folder_roles: (role, request) =>
+				folder_roles: (role: FolderRole, request) =>
 					!!(
 						role.sharedFolderId === this.getResourceId(request.resource) &&
 						role.userId === request.principal
 					),
-				relay_roles: (role, request) => {
+				relay_roles: (role: RelayRole, request) => {
 					const folder = this.relayManager.remoteFolders.get(
 						this.getResourceId(request.resource),
 					);
@@ -518,7 +538,7 @@ export class PolicyManager implements IPolicyManager {
 						role.userId === request.principal
 					);
 				},
-				shared_folders: (folder, request) =>
+				shared_folders: (folder: RemoteSharedFolder, request) =>
 					!!(folder.id === this.getResourceId(request.resource)),
 			},
 			evaluate: this.evaluateFolderManageUsers.bind(this),
@@ -598,28 +618,19 @@ export class PolicyManager implements IPolicyManager {
 
 	private hasFolderWriteAccess(userId: string, folderId: string): boolean {
 		const folder = this.relayManager.remoteFolders.get(folderId);
-		if (!folder) return false;
-
-		// Check folder role first (for both private and public folders)
-		const folderRole = this.getUserFolderRole(userId, folderId);
-		if (folderRole && this.roleHasWritePermission(folderRole)) {
-			return true;
+		if (!folder || !this.hasRelayRole(userId, folder.relayId, ["Owner", "Member"])) {
+			return false;
 		}
 
-		// For public folders, check relay role
-		if (!folder.private) {
-			const relayRole = this.getUserRelayRole(userId, folder.relayId);
-			if (relayRole && this.roleHasWritePermission(relayRole)) {
-				return true;
-			}
-		}
-
-		return false;
+		// Public folders inherit the relay grant; private folders also require a folder grant.
+		return !folder.private || this.hasFolderRole(userId, folderId, ["Owner", "Member"]);
 	}
 
 	private hasFolderManagementAccess(userId: string, folderId: string): boolean {
 		const folder = this.relayManager.remoteFolders.get(folderId);
-		if (!folder) return false;
+		if (!folder || !this.hasRelayRole(userId, folder.relayId, ["Owner", "Member"])) {
+			return false;
+		}
 
 		// Relay owner always has management access
 		if (this.isRelayOwnerForFolder(userId, folderId)) {
@@ -628,7 +639,7 @@ export class PolicyManager implements IPolicyManager {
 
 		// For private folders, only folder owners can manage
 		if (folder.private) {
-			return this.hasFolderRole(userId, folderId, ["Owner"]);
+			return this.ownsPrivateFolder(userId, folderId);
 		}
 
 		// For public folders, creator can manage
@@ -651,12 +662,6 @@ export class PolicyManager implements IPolicyManager {
 				role.userId === userId
 		);
 		return relayRole?.role || null;
-	}
-
-	private roleHasWritePermission(roleName: string): boolean {
-		// Explicit write permission mapping - extensible for future roles
-		const writeRoles = ["Owner", "Member"]; // Reader deliberately excluded
-		return writeRoles.includes(roleName);
 	}
 
 	private hasStorageQuota(folderId: string, fileSize: number): boolean {
@@ -706,7 +711,7 @@ export class PolicyManager implements IPolicyManager {
 
 	private evaluateFolderUpload(request: AuthorizationRequest): boolean {
 		const folderId = this.getResourceId(request.resource);
-		const fileSize = request.context?.fileSize || 0;
+		const fileSize = (request.context?.fileSize as number) || 0;
 		return (
 			this.hasFolderWriteAccess(request.principal, folderId) &&
 			this.hasStorageQuota(folderId, fileSize)
@@ -741,7 +746,9 @@ export class PolicyManager implements IPolicyManager {
 	private evaluateFolderManageUsers(request: AuthorizationRequest): boolean {
 		const folderId = this.getResourceId(request.resource);
 		const folder = this.relayManager.remoteFolders.get(folderId);
-		if (!folder) return false;
+		if (!folder || !this.hasRelayRole(request.principal, folder.relayId, ["Owner", "Member"])) {
+			return false;
+		}
 
 		// Relay owner can always manage users (to add themselves to private folders)
 		if (this.isRelayOwnerForFolder(request.principal, folderId)) {
@@ -749,6 +756,25 @@ export class PolicyManager implements IPolicyManager {
 		}
 
 		// For any private folder, folder owners can manage users
-		return this.hasFolderRole(request.principal, folderId, ["Owner"]);
+		return folder.private && this.ownsPrivateFolder(request.principal, folderId);
+	}
+
+	// A private folder's creator owns it from the moment it exists, but the
+	// server writes that grant on its own and it reaches the client over the
+	// realtime feed, not in the create response. While that first record is
+	// still on its way, the creator stands in for it. The pending marker is
+	// what makes this a window and not a standing right: a creator whose grant
+	// was later removed, or who starts a fresh session before roles hydrate,
+	// has no marker and is bound by the records alone.
+	private ownsPrivateFolder(userId: string, folderId: string): boolean {
+		// Asked first so that a check which sees the user's record also retires
+		// the marker, whichever way the check then answers.
+		const pending = this.relayManager.hasPendingCreatorGrant(folderId);
+		if (this.hasFolderRole(userId, folderId, ["Owner"])) return true;
+		return (
+			pending &&
+			this.getUserFolderRole(userId, folderId) === null &&
+			this.isFolderCreator(userId, folderId)
+		);
 	}
 }

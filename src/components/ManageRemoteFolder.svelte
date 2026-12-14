@@ -1,17 +1,11 @@
 <script lang="ts">
 	import SettingItemHeading from "./SettingItemHeading.svelte";
-	import {
-		type Relay,
-		type RelayRole,
-		type FolderRole,
-		type RemoteSharedFolder,
-		type Role,
-	} from "../Relay";
+	import { offeredFolderRoles, type Relay, type RelayRole, type FolderRole, type RemoteSharedFolder, type Role } from "../Relay";
 	import SettingItem from "./SettingItem.svelte";
 	import type Live from "src/main";
 	import { SharedFolders, type SharedFolder } from "src/SharedFolder";
-	import { debounce } from "obsidian";
-	import { createEventDispatcher, onMount } from "svelte";
+	import { debounce, Notice } from "obsidian";
+	import { createEventDispatcher, onMount, tick } from "svelte";
 	import { derived, writable } from "svelte/store";
 	import type { ObservableMap } from "src/observable/ObservableMap";
 	import Breadcrumbs from "./Breadcrumbs.svelte";
@@ -43,9 +37,8 @@
 
 	plugin.relayManager.refreshRemoteFolder(remoteFolder);
 
-	let relayStore = derived([relayRoles], ([$relayRoles]) => {
-		return $relayRoles.find((role) => role.relayId === $remoteFolder.relayId)
-			?.relay;
+	let relayStore = derived([plugin.relayManager.relays, remoteFolder], ([$relays, $remoteFolder]) => {
+		return $relays.get($remoteFolder.relayId);
 	});
 
 	let folderStore = derived($sharedFolders, ($sharedFolders) => {
@@ -54,13 +47,17 @@
 			.find((folder) => folder.guid === remoteFolder.guid);
 	});
 
-	// Dynamic role loading for forwards compatibility
-	const availableRoles = derived([plugin.relayManager.roles], ([$roles]) => {
-		return $roles.values().sort(rolePrioritySort);
-	});
+	const availableRoles = derived(
+		[plugin.relayManager.roles, relayRoles, remoteFolder],
+		([$roles, $relayRoles, $remoteFolder]) => new Map(
+			$relayRoles.values()
+				.filter((role) => role.relayId === $remoteFolder.relayId)
+				.map((role) => [role.userId, offeredFolderRoles($roles.values(), role.role).sort(rolePrioritySort)] as const),
+		),
+	);
 
-	function rolePrioritySort(a: { name: Role }, b: { name: Role }) {
-		const priority: Record<Role, number> = { Owner: 0, Member: 1, Reader: 2 };
+	function rolePrioritySort(a: { name: string }, b: { name: string }) {
+		const priority: Record<string, number> = { Owner: 0, Member: 1, Reader: 2 };
 		return (priority[a.name] ?? 999) - (priority[b.name] ?? 999);
 	}
 
@@ -97,6 +94,8 @@
 	let nameInput: HTMLInputElement;
 	let updating = writable(false);
 	let lastSavedName = remoteFolder.name;
+	let deletingLocal = false;
+	let deletingRemote = false;
 
 	// Create a reactive variable for the private flag to ensure breadcrumbs update
 	$: isPrivate = $remoteFolder?.private || false;
@@ -114,7 +113,7 @@
 		const payload = {
 			relay: relay.id,
 			quantity: 10,
-			user_email: plugin.loginManager.user.email,
+			user_email: plugin.loginManager.getAccountEmailForRequest(),
 		};
 		const encodedPayload = btoa(JSON.stringify(payload))
 			.replace(/\+/g, "-")
@@ -129,13 +128,14 @@
 	let syncSettings: SyncSettingsManager | undefined =
 		$folderStore?.syncSettingsManager;
 
+	// Attachments sync to the local folder's own relay, which need not be the
+	// relay of the remote folder shown here.
 	let noStorage = derived(
-		[folderStore, relayRoles],
-		([$folderStore, $relayRoles]) => {
-			return (
-				$relayRoles.find((role) => role.relay === $folderStore?.remote?.relay)
-					?.relay?.storageQuota?.quota === 0
-			);
+		[folderStore, plugin.relayManager.relays],
+		([$folderStore, $relays]) => {
+			const remote = $folderStore?.remote;
+			const relay = remote && $relays.get(remote.relayId);
+			return relay?.storageQuota?.quota === 0;
 		},
 	);
 
@@ -211,35 +211,54 @@
 		dispatch("goBack", { clear: true });
 	}
 
-	function handleDeleteLocal() {
-		if ($folderStore) {
-			const folder = plugin.vault.getFolderByPath($folderStore.path);
-			if (folder) {
-				plugin.app.vault.trash(folder, false);
-			}
+	async function handleDeleteLocal() {
+		if (deletingLocal || !$folderStore) return;
+		const folder = plugin.vault.getFolderByPath($folderStore.path);
+		if (!folder) return;
+
+		deletingLocal = true;
+		try {
+			await tick();
+			await new Promise<void>((resolve) =>
+				window.requestAnimationFrame(() => resolve()),
+			);
+			await plugin.app.vault.trash(folder, false);
+		} catch (error) {
+			errorLog("Failed to move shared folder to trash", error);
+			new Notice("Failed to move the Shared Folder to trash.");
+		} finally {
+			deletingLocal = false;
 		}
 	}
 
 	async function handleDeleteRemote() {
+		if (deletingRemote) return;
+		deletingRemote = true;
 		try {
 			await plugin.relayManager.deleteRemote(remoteFolder);
-			if ($folderStore) {
-				$folderStore.remote = undefined;
+			const folder = $folderStore;
+			if (folder) {
+				folder.remote = undefined;
 				plugin.sharedFolders.notifyListeners();
-				dispatch("manageSharedFolder", { folder: $folderStore });
+				dispatch("manageSharedFolder", { folder });
 				return;
 			}
 		} catch (error) {
 			errorLog("Failed to delete remote folder:", error);
+			handleServerError(error, "Failed to delete folder from Relay Server.");
+			return;
+		} finally {
+			deletingRemote = false;
 		}
 		dispatch("goBack", {});
 	}
 
 	function handleEditUsersToggle(event: KeyboardEvent | MouseEvent) {
+		// No instanceof: the settings window has its own event constructors,
+		// so events born there never match this realm's classes.
 		if (
-			event instanceof MouseEvent ||
-			(event instanceof KeyboardEvent &&
-				(event.key === "Enter" || event.key === " "))
+			event.type === "click" ||
+			("key" in event && (event.key === "Enter" || event.key === " "))
 		) {
 			isEditingUsers.update((value) => !value);
 		}
@@ -275,23 +294,25 @@
 			plugin.app,
 			plugin.relayManager,
 			remoteFolder,
-			async (userIds: string[], role) => {
-				try {
-					// Add all selected users
-					for (const userId of userIds) {
-						await plugin.relayManager.addFolderRole(remoteFolder, userId, role);
-					}
-				} catch (error) {
-					handleServerError(error, "Failed to add users to folder.");
-				}
-			},
+			async (grants) =>
+				Promise.all(
+					grants.map((grant) =>
+						plugin.relayManager.addFolderRole(
+							remoteFolder,
+							grant,
+						),
+					),
+				).then(() => undefined),
 		);
 		modal.open();
 	}
 
 	async function handleFolderRoleChange(folderRole: FolderRole, newRole: Role) {
 		try {
-			await plugin.relayManager.updateFolderRole(folderRole, newRole);
+			await plugin.relayManager.updateFolderRole(
+				folderRole,
+				newRole,
+			);
 		} catch (error) {
 			handleServerError(error, "Failed to change user role.");
 			throw error;
@@ -396,27 +417,29 @@
 	}
 </script>
 
-<Breadcrumbs
-	items={[
-		{
-			type: "home",
-			onClick: () => dispatch("goBack", { clear: true }),
-		},
-		{
-			type: "relay",
-			relay: $remoteFolder.relay,
-			onClick: () => handleManageRelay($remoteFolder.relay),
-		},
-		{
-			type: "remoteFolder",
-			remoteFolder: {
-				...$remoteFolder,
-				name: displayName,
-				private: isPrivate,
+{#if $relayStore}
+	<Breadcrumbs
+		items={[
+			{
+				type: "home",
+				onClick: () => dispatch("goBack", { clear: true }),
 			},
-		},
-	]}
-/>
+			{
+				type: "relay",
+				relay: $relayStore,
+				onClick: () => $relayStore && handleManageRelay($relayStore),
+			},
+			{
+				type: "remoteFolder",
+				remoteFolder: {
+					...$remoteFolder,
+					name: displayName,
+					private: isPrivate,
+				},
+			},
+		]}
+	/>
+{/if}
 
 {#if $canManageUsers && !$canReadFolder}
 	<div
@@ -455,7 +478,11 @@
 			name="Add this folder to your vault"
 			description="Download and sync this folder to your local device"
 		>
-			<button class="mod-cta system3-button" on:click={debounce(handleAddToVault)}>
+			<button
+				class="mod-cta system3-button"
+				data-action="add-to-vault"
+				on:click={debounce(handleAddToVault)}
+			>
 				Add to vault
 			</button>
 		</SettingItem>
@@ -487,7 +514,7 @@
 		{/if}
 	</SettingItemHeading>
 
-	<SettingGroup>
+	<SettingGroup list>
 		{#each $virtualFolderRoles as role}
 		<AccountSettingItem user={role.user}>
 			{#if isPrivate}
@@ -507,11 +534,15 @@
 						<select
 							class="dropdown"
 							value={role.role}
+							disabled={!$availableRoles.get(role.userId)?.length}
 							data-role-id={role.id}
 							on:change={handleFolderRoleChangeEvent}
 						>
-							{#each $availableRoles as role}
-								<option value={role.name}>{role.name}</option>
+							{#if !$availableRoles.get(role.userId)?.some((option) => option.name === role.role)}
+								<option value={role.role} disabled>{role.role}</option>
+							{/if}
+							{#each $availableRoles.get(role.userId) ?? [] as option}
+								<option value={option.name}>{option.name}</option>
 							{/each}
 						</select>
 					</div>
@@ -546,7 +577,7 @@
 			helpText="You must have attachment storage available in order to sync attachments."
 		></SettingItemHeading>
 
-		<SettingGroup>
+		<SettingGroup list>
 			{#if displayName !== $folderStore.name}
 			<SettingItem
 				name="Local path"
@@ -559,8 +590,12 @@
 			{@const locked = $noStorage && category.requiresStorage}
 			{@const on = category.enabled && !locked}
 			{@const disabled = isUpdating || !category.canToggle}
-			<SlimSettingItem name={category.name} description={category.description}>
-				<div class="setting-item-control">
+			<SlimSettingItem toggle name={category.name} description={category.description}>
+				<div
+					class="setting-item-control"
+					data-sync-category={name}
+					data-locked={locked}
+				>
 					{#if locked}
 						<Lock />
 					{/if}
@@ -589,6 +624,7 @@
 			<SlimSettingItem name="">
 				<button
 					class="mod-cta"
+					data-action="buy-storage"
 					on:click={debounce(() => {
 						handleUpgrade($relayStore);
 					})}
@@ -608,7 +644,7 @@
 	<SettingGroup>
 		{#if $relayStore}
 			{#if $canMakeFolderPrivate}
-				{#if !remoteFolder?.private && remoteFolder?.relay.version > 0}
+				{#if !remoteFolder.private && $relayStore.version > 0}
 					<SettingItem
 						name="Make private"
 						description="Convert this folder to a private folder and manage access"
@@ -624,7 +660,12 @@
 					name="Remove from Relay Server"
 					description={`Deletes the remote folder from the Relay Server. Local files will be preserved.`}
 				>
-					<button class="mod-destructive" on:click={debounce(handleDeleteRemote)}>
+					<button
+						class="mod-destructive"
+						disabled={deletingRemote}
+						aria-busy={deletingRemote}
+						on:click={handleDeleteRemote}
+					>
 						Delete from Relay Server
 					</button>
 				</SettingItem>
@@ -638,9 +679,9 @@
 			>
 				<button
 					class="mod-warning"
-					on:click={debounce(() => {
-						handleDeleteLocal();
-					})}
+					disabled={deletingLocal}
+					aria-busy={deletingLocal}
+					on:click={handleDeleteLocal}
 				>
 					Move to trash
 				</button>

@@ -1,4 +1,4 @@
-import { NamespacedSettings, Settings } from "./SettingsStorage";
+import { NamespacedSettings, type SettingsTree } from "./SettingsStorage";
 
 export interface SyncCategory {
 	enabled: boolean;
@@ -96,6 +96,14 @@ export class SyncSettingsManager extends NamespacedSettings<
 		},
 	};
 
+	/** The toggleable categories in schema order, for surfaces built from the schema. */
+	static get categories(): { key: keyof SyncFlags; name: string; description: string }[] {
+		return (Object.keys(SyncSettingsManager.schema) as (keyof SyncFlags)[]).map((key) => {
+			const entry = SyncSettingsManager.schema[key];
+			return { key, name: entry.name, description: entry.description };
+		});
+	}
+
 	static readonly defaultFlags = Object.fromEntries(
 		Object.entries(SyncSettingsManager.schema).map(([key, schema]) => [
 			key,
@@ -104,7 +112,7 @@ export class SyncSettingsManager extends NamespacedSettings<
 	) as Record<keyof SyncFlags, boolean>;
 
 	constructor(
-		settings: Settings<Record<keyof SyncFlags, boolean>>,
+		settings: SettingsTree,
 		path: string,
 		public enabled = true,
 	) {

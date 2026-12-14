@@ -2,7 +2,7 @@
 	import SecretText from "./SecretText.svelte";
 	import SettingItemHeading from "./SettingItemHeading.svelte";
 	import { customFetch } from "../customFetch";
-	import {
+	import { offeredRelayRoles,
 		hasPermissionParents,
 		type Relay,
 		type RelayInvitation,
@@ -11,10 +11,11 @@
 		type RemoteSharedFolder,
 		type Role,
 	} from "src/Relay";
+	import type { FolderRoleGrant } from "src/RelayManager";
 	import type Live from "src/main";
 	import { SharedFolders, type SharedFolder } from "src/SharedFolder";
 	import RemoteFolder from "./RemoteFolder.svelte";
-	import { Notice, debounce, normalizePath, setIcon } from "obsidian";
+	import { Notice, Platform, debounce, normalizePath, setIcon } from "obsidian";
 	import { createEventDispatcher, onMount, onDestroy } from "svelte";
 	import { derived, writable, get } from "svelte/store";
 	import { Edit, Check, Download, X } from "lucide-svelte";
@@ -62,6 +63,9 @@
 	);
 
 	export let sharedFolders!: SharedFolders;
+	const pendingFolderShares = new Map<string, Promise<SharedFolder>>();
+	const pendingFolderGuids = new Map<string, string>();
+	const pendingRemoteFolders = new Map<string, RemoteSharedFolder>();
 
 	const hasDownloadedFolders = derived(
 		[remoteFolders, sharedFolders, plugin.relayManager.folderRoles],
@@ -92,6 +96,7 @@
 	import { minimark } from "src/minimark";
 	import { handleServerError } from "../utils/toastStore";
 
+	import { ownerWin } from "./ownerWindow";
 	plugin.relayManager.refreshRelay(relay);
 
 	async function checkRelayHost(relay: Relay) {
@@ -144,13 +149,13 @@
 		return a.user.name > b.user.name ? 1 : -1;
 	}
 
-	// Dynamic role loading for forwards compatibility
+	// Offer only roles supported for relay membership.
 	const availableRoles = derived([plugin.relayManager.roles], ([$roles]) => {
-		return $roles.values().sort(rolePrioritySort);
+		return offeredRelayRoles($roles.values()).sort(rolePrioritySort);
 	});
 
-	function rolePrioritySort(a: { name: Role }, b: { name: Role }) {
-		const priority: Record<Role, number> = { Owner: 0, Member: 1, Reader: 2 };
+	function rolePrioritySort(a: { name: string }, b: { name: string }) {
+		const priority: Record<string, number> = { Owner: 0, Member: 1, Reader: 2 };
 		return (priority[a.name] ?? 999) - (priority[b.name] ?? 999);
 	}
 
@@ -243,7 +248,7 @@
 		const payload = {
 			relay: relay.id,
 			quantity: 10,
-			user_email: plugin.loginManager.user.email,
+			user_email: plugin.loginManager.getAccountEmailForRequest(),
 		};
 		const encodedPayload = btoa(JSON.stringify(payload))
 			.replace(/\+/g, "-")
@@ -352,7 +357,9 @@
 	}
 
 	function handleDestroy() {
-		plugin.relayManager.destroyRelay(relay);
+		plugin.relayManager.destroyRelay(relay).catch((error) => {
+			handleServerError(error, "Failed to delete relay");
+		});
 		dispatch("goBack", {});
 	}
 
@@ -364,7 +371,10 @@
 
 	async function handleRoleChange(relay_role: RelayRole, newRole: Role) {
 		try {
-			await plugin.relayManager.updateRelayRole(relay_role, newRole);
+			await plugin.relayManager.updateRelayRole(
+				relay_role,
+				newRole,
+			);
 		} catch (error) {
 			handleServerError(error, "Failed to change user role.");
 			throw error;
@@ -386,16 +396,21 @@
 	}
 
 	function handleEditMembersToggle(event: KeyboardEvent | MouseEvent) {
+		// No instanceof: the settings window has its own event constructors,
+		// so events born there never match this realm's classes.
 		if (
-			event instanceof MouseEvent ||
-			(event instanceof KeyboardEvent &&
-				(event.key === "Enter" || event.key === " "))
+			event.type === "click" ||
+			("key" in event && (event.key === "Enter" || event.key === " "))
 		) {
 			isEditingMembers.update((value) => !value);
 		}
 	}
 
 	// Permission stores - direct store subscriptions
+	const canCreateFolder = plugin.relayManager.userCan(
+		["relay", "create_folder"],
+		relay,
+	);
 	const canManageUsers = plugin.relayManager.userCan(
 		["relay", "manage_users"],
 		relay,
@@ -422,64 +437,88 @@
 		folderPath: string,
 		folderName: string,
 		isPrivate: boolean,
-		userIds: string[],
+		grants: FolderRoleGrant[],
 	): Promise<SharedFolder>;
 	// Implementation
 	async function onChoose(
 		folderPath: string,
 		folderName?: string,
 		isPrivate?: boolean,
-		userIds?: string[],
+		grants?: FolderRoleGrant[],
 	): Promise<SharedFolder> {
+		if (!$canCreateFolder) throw new Error("You cannot share folders on this relay.");
 		const normalizedPath = normalizePath(folderPath);
-		let folder = sharedFolders.find((folder) => folder.path == normalizedPath);
+		const pending = pendingFolderShares.get(normalizedPath);
+		if (pending) return pending;
 
-		if (plugin.vault.getFolderByPath(normalizedPath) === null) {
-			await plugin.vault.createFolder(normalizedPath);
-		}
-
-		const remoteName =
-			folderName || normalizedPath.split("/").pop() || normalizedPath;
-		let remote: RemoteSharedFolder;
-
-		// If folder doesn't exist as shared folder yet, create it
-		if (!folder) {
-			remote = await plugin.relayManager.createRemoteFolder(
-				uuidv4(),
-				remoteName,
-				relay,
-				isPrivate ?? false,
+		const operation = (async () => {
+			let folder = sharedFolders.find(
+				(folder) => folder.path == normalizedPath,
 			);
-			folder = sharedFolders.init(normalizedPath, remote);
-		} else {
-			remote = await plugin.relayManager.createRemoteFolder(
-				folder.guid,
-				remoteName,
-				relay,
-				isPrivate ?? false,
-			);
-			folder.remote = remote;
-		}
 
-		// Add users to the private folder if it's private
-		if (isPrivate && userIds && userIds.length > 0) {
-			for (const userId of userIds) {
-				await plugin.relayManager.addFolderRole(remote, userId, "Member");
+			if (plugin.vault.getFolderByPath(normalizedPath) === null) {
+				await plugin.vault.createFolder(normalizedPath);
+			}
+
+			const remoteName =
+				folderName || normalizedPath.split("/").pop() || normalizedPath;
+			const folderGuid =
+				folder?.guid ?? pendingFolderGuids.get(normalizedPath) ?? uuidv4();
+			pendingFolderGuids.set(normalizedPath, folderGuid);
+
+			let remote =
+				folder?.remote ??
+				pendingRemoteFolders.get(normalizedPath) ??
+				relay.folders.find((remote) => remote.guid === folderGuid);
+			if (!remote) {
+				remote = await plugin.relayManager.createRemoteFolder(
+					folderGuid,
+					remoteName,
+					relay,
+					isPrivate ?? false,
+				);
+				pendingRemoteFolders.set(normalizedPath, remote);
+			}
+			if (!folder) {
+				folder = sharedFolders.init(normalizedPath, remote);
+			} else {
+				folder.remote = remote;
+			}
+
+			if (isPrivate && grants && grants.length > 0) {
+				await Promise.all(
+					grants.map((grant) =>
+						plugin.relayManager.addFolderRole(
+							remote,
+							grant,
+						),
+					),
+				);
+			}
+
+			folder.connect();
+			plugin.sharedFolders.notifyListeners();
+			pendingFolderGuids.delete(normalizedPath);
+			pendingRemoteFolders.delete(normalizedPath);
+
+			if (grants && grants.length > 0) {
+				ownerWin(rootEl).setTimeout(() => {
+					dispatch("manageRemoteFolder", {
+						remoteFolder: remote,
+					});
+				}, 100);
+			}
+			return folder;
+		})();
+
+		pendingFolderShares.set(normalizedPath, operation);
+		try {
+			return await operation;
+		} finally {
+			if (pendingFolderShares.get(normalizedPath) === operation) {
+				pendingFolderShares.delete(normalizedPath);
 			}
 		}
-
-		folder.connect();
-		plugin.sharedFolders.notifyListeners();
-
-		if (userIds && userIds.length > 0) {
-			// Navigate to the remote folder after successful creation
-			setTimeout(() => {
-				dispatch("manageRemoteFolder", {
-					remoteFolder: remote,
-				});
-			}, 100);
-		}
-		return folder;
 	}
 
 	const shareFolderModal = new ShareFolderModal(
@@ -522,6 +561,7 @@
 	onDestroy(() => {
 		shareFolderModal?.destroy();
 	});
+	let rootEl: HTMLElement;
 </script>
 
 <Breadcrumbs
@@ -584,7 +624,7 @@
 		</button>
 	{/if}
 </SettingItemHeading>
-<SettingGroup>
+<SettingGroup list>
 	{#each $remoteFolders.values() as remote}
 		{#if $viewAsAdmin ? get(plugin.relayManager.userCan(["folder", "manage_users"], remote)) : get(plugin.relayManager.userCan(["folder", "read_content"], remote))}
 			<SlimSettingItem>
@@ -603,6 +643,7 @@
 							handleAddToVault(remote);
 						})}
 						label="Add to vault"
+						action="add-to-vault"
 					>
 						<Download
 							class="svg-icon lucide-settings"
@@ -616,38 +657,44 @@
 							remoteFolder: remote,
 						});
 					})}
+					action="manage-folder"
 				></SettingsControl>
 			</SlimSettingItem>
 		{/if}
 	{/each}
 
-	<SettingItem description="" name="">
-		<button
-			class="mod-cta"
-			aria-label="Select a folder to share it with this Relay Server"
-			on:click={debounce(() => {
-				if (relay.version === 0) {
-					// For relay version 0, go directly to folder selection
-					const folderModal = new FolderSuggestModal(
-						plugin.app,
-						"Choose or create folder...",
-						new Set(
-							sharedFolders.filter((f) => !!f.relayId).map((f) => f.path),
-						).add("/"),
-						sharedFolders,
-						onChoose,
-					);
-					folderModal.open();
-				} else {
-					// For relay version > 0, use the full modal with privacy settings
-					shareFolderModal.open();
-				}
-			})}>Share local folder</button
-		>
-	</SettingItem>
+	{#if $canCreateFolder}
+		<SettingItem description="" name="">
+			<button
+				class="mod-cta"
+				data-action="share-folder"
+				aria-label="Select a folder to share it with this Relay Server"
+				on:click={debounce(() => {
+					if (relay.version === 0 && !Platform.isMobile) {
+						// For relay version 0, go directly to folder selection.
+						// Mobile routes through the share modal instead, whose inline
+						// picker replaces the desktop-only suggest overlay.
+						const folderModal = new FolderSuggestModal(
+							plugin.app,
+							"Choose or create folder...",
+							new Set(
+								sharedFolders.filter((f) => !!f.relayId).map((f) => f.path),
+							).add("/"),
+							sharedFolders,
+							onChoose,
+						);
+						folderModal.open();
+					} else {
+						// For relay version > 0, use the full modal with privacy settings
+						shareFolderModal.open();
+					}
+				})}>Share local folder</button
+			>
+		</SettingItem>
+	{/if}
 </SettingGroup>
 
-<div class="spacer"></div>
+<div class="spacer" bind:this={rootEl}></div>
 
 <div class="users-header">
 	<SettingItemHeading name="Users">
@@ -670,7 +717,7 @@
 	</SettingItemHeading>
 </div>
 
-<SettingGroup>
+<SettingGroup list>
 	{#each $roles.values().sort(userSort) as item}
 		<AccountSettingItem user={item.user}>
 			{#if $canManageUsers}
@@ -697,6 +744,9 @@
 							data-role-id={item.id}
 							on:change={handleRoleChangeEvent}
 						>
+							{#if !$availableRoles.some((role) => role.name === item.role)}
+								<option value={item.role} disabled>{item.role}</option>
+							{/if}
 							{#each $availableRoles as role}
 								<option value={role.name}>{role.name}</option>
 							{/each}
@@ -956,6 +1006,7 @@
 		>
 			<button
 				class="mod-warning"
+				data-action="leave-relay"
 				on:click={debounce(() => {
 					handleLeaveRelay();
 				})}

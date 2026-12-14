@@ -1,4 +1,10 @@
 import type { TimeProvider } from "./TimeProvider";
+import type { App, EventRef } from "obsidian";
+
+/** Render a thrown value for a log line. */
+export function describeError(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
 
 type LogLevel = "debug" | "warn" | "log" | "error";
 
@@ -57,66 +63,125 @@ type LogEntry = {
 	level: LogLevel;
 	message: string;
 	callerInfo: string;
+	/** Sink id resolved at log time; null/unknown drains to the default sink. */
+	sink?: string | null;
 };
+
+/**
+ * A registered log destination. In Obsidian exactly one sink exists and
+ * behavior is unchanged. Headless daemons (relay-cli) may host several
+ * runtimes in one process; each registers its own sink so one runtime's
+ * logging can never rebind another's lines.
+ */
+type LogSink = {
+	adapter: IFileAdapter;
+	logFilePath: string;
+};
+
+const logSinks = new Map<string, LogSink>();
+let defaultSinkId: string | null = null;
+let sinkResolver: (() => string | null) | null = null;
+
+/**
+ * Install a per-log-call sink resolver (e.g. AsyncLocalStorage-backed in the
+ * headless daemon). Returning null routes the line to the default
+ * (last-initialized) sink. No resolver = single-sink behavior.
+ */
+export function setLogSinkResolver(
+	resolver: (() => string | null) | null,
+): void {
+	sinkResolver = resolver;
+}
 
 export function initializeLogger(
 	adapter: IFileAdapter,
 	timeProvider: TimeProvider,
 	logFilePath: string,
 	config?: Partial<LogConfig>,
-) {
+): string {
+	// Sink ids are the log file path, disambiguated when two runtimes use
+	// the same relative path against different adapters.
+	let sinkId = logFilePath;
+	for (
+		let counter = 2;
+		logSinks.has(sinkId) && logSinks.get(sinkId)!.adapter !== adapter;
+		counter += 1
+	) {
+		sinkId = `${logFilePath}#${counter}`;
+	}
+	const existing = logSinks.get(sinkId);
+	logSinks.set(sinkId, { adapter, logFilePath });
+	// The most recently initialized sink is the default destination for
+	// lines that no resolver attributes to a specific sink.
+	defaultSinkId = sinkId;
 	fileAdapter = adapter;
 	currentLogFile = logFilePath;
 	if (config) {
 		logConfig = { ...logConfig, ...config };
 	}
-	timeProvider.setInterval(flushLogs, logConfig.batchInterval);
+	if (!existing) {
+		timeProvider.setInterval(flushLogs, logConfig.batchInterval);
+	}
+	return sinkId;
 }
 
 export async function flushLogs() {
 	if (logBuffer.length === 0) return;
 
-	const entries = [...logBuffer];
-	logBuffer.length = 0;
+	const entries = logBuffer.splice(0, logBuffer.length);
+	const groups = new Map<string, LogEntry[]>();
+	for (const entry of entries) {
+		const sinkId =
+			entry.sink && logSinks.has(entry.sink) ? entry.sink : defaultSinkId;
+		if (sinkId === null) continue; // no sink registered yet — drop (unchanged)
+		const group = groups.get(sinkId);
+		if (group) group.push(entry);
+		else groups.set(sinkId, [entry]);
+	}
 
-	for (let retry = 0; retry < logConfig.maxRetries; retry++) {
-		try {
-			await rotateLogIfNeeded();
-			const logContent = entries.map(formatLogEntry).join("\n") + "\n";
-			await fileAdapter.append(currentLogFile, logContent);
-			return;
-		} catch (error) {
-			console.error(`Failed to write logs (attempt ${retry + 1}):`, error);
-			if (retry === logConfig.maxRetries - 1) {
-				console.error("Max retries reached. Discarding log entries.");
+	for (const [sinkId, group] of groups) {
+		const sink = logSinks.get(sinkId)!;
+		for (let retry = 0; retry < logConfig.maxRetries; retry++) {
+			try {
+				await rotateLogIfNeeded(sink);
+				const logContent = group.map(formatLogEntry).join("\n") + "\n";
+				await sink.adapter.append(sink.logFilePath, logContent);
+				break;
+			} catch (error) {
+				console.error(`Failed to write logs (attempt ${retry + 1}):`, error);
+				if (retry === logConfig.maxRetries - 1) {
+					console.error("Max retries reached. Discarding log entries.");
+				}
 			}
 		}
 	}
 }
 
-async function rotateLogIfNeeded(): Promise<void> {
-	const stat = await fileAdapter.stat(currentLogFile);
+async function rotateLogIfNeeded(sink: LogSink): Promise<void> {
+	const logFile = sink.logFilePath;
+	const adapter = sink.adapter;
+	const stat = await adapter.stat(logFile);
 	if (stat && stat.size > logConfig.maxFileSize) {
 		for (let i = logConfig.maxBackups; i > 0; i--) {
-			const oldFile = `${currentLogFile}.${i}`;
-			const newFile = `${currentLogFile}.${i + 1}`;
-			if (await fileAdapter.exists(oldFile)) {
+			const oldFile = `${logFile}.${i}`;
+			const newFile = `${logFile}.${i + 1}`;
+			if (await adapter.exists(oldFile)) {
 				if (i === logConfig.maxBackups) {
 					// Remove oldest backup - ignore if already deleted (race condition)
 					try {
-						await fileAdapter.remove(oldFile);
+						await adapter.remove(oldFile);
 					} catch {
 						// File may have been deleted by concurrent rotation
 					}
 				} else {
 					// Remove destination first if it exists (Obsidian rename doesn't overwrite)
 					try {
-						await fileAdapter.remove(newFile);
+						await adapter.remove(newFile);
 					} catch {
 						// Destination didn't exist, which is fine
 					}
 					try {
-						await fileAdapter.rename(oldFile, newFile);
+						await adapter.rename(oldFile, newFile);
 					} catch {
 						// Source may have been moved by concurrent rotation
 					}
@@ -124,21 +189,21 @@ async function rotateLogIfNeeded(): Promise<void> {
 			}
 		}
 
-		if (await fileAdapter.exists(currentLogFile)) {
+		if (await adapter.exists(logFile)) {
 			// Remove destination first if it exists
 			try {
-				await fileAdapter.remove(`${currentLogFile}.1`);
+				await adapter.remove(`${logFile}.1`);
 			} catch {
 				// Destination didn't exist, which is fine
 			}
 			try {
-				await fileAdapter.rename(currentLogFile, `${currentLogFile}.1`);
+				await adapter.rename(logFile, `${logFile}.1`);
 			} catch {
 				// Source may have been moved by concurrent rotation
 			}
 		}
 
-		await fileAdapter.write(currentLogFile, "");
+		await adapter.write(logFile, "");
 	}
 }
 
@@ -161,42 +226,54 @@ function createToastFunction(notifier: INotifier, debug: boolean) {
 }
 
 const SENSITIVE_KEYS = ["token", "authorization", "email", "key"];
+const SENSITIVE_QUERY_VALUE =
+	/(\b(?:access_token|refresh_token|id_token|token)=)[A-Za-z0-9%._~+/=-]+/gi;
+const BEARER_CREDENTIAL =
+	/(\bBearer\s+)[A-Za-z0-9%._~+/=-]+/gi;
+
+function redactSensitiveText(text: string): string {
+	return text
+		.replace(SENSITIVE_QUERY_VALUE, "$1[REDACTED]")
+		.replace(BEARER_CREDENTIAL, "$1[REDACTED]");
+}
 
 function serializeArg(arg: unknown): string {
 	if (typeof arg === "object" && arg !== null) {
 		const seen = new WeakSet();
 		try {
-			return JSON.stringify(
-				arg,
-				(key, value) => {
-					if (typeof value === "object" && value !== null) {
-						if (seen.has(value)) {
-							return "[Circular]";
+			return redactSensitiveText(
+				JSON.stringify(
+					arg,
+					(key, value: unknown) => {
+						if (typeof value === "object" && value !== null) {
+							if (seen.has(value)) {
+								return "[Circular]";
+							}
+							seen.add(value);
 						}
-						seen.add(value);
-					}
-					// Filter out sensitive information
-					if (
-						typeof key === "string" &&
-						SENSITIVE_KEYS.some((sk) =>
-							key.toLowerCase().includes(sk.toLowerCase()),
-						)
-					) {
-						return "[REDACTED]";
-					}
-					if (value instanceof Error) {
-						return {
-							name: value.name,
-							message: value.message,
-							stack: value.stack
-								?.split("\n")
-								.map((line) => line.trim())
-								.join(" "),
-						};
-					}
-					return value;
-				},
-				2,
+						// Filter out sensitive information
+						if (
+							typeof key === "string" &&
+							SENSITIVE_KEYS.some((sk) =>
+								key.toLowerCase().includes(sk.toLowerCase()),
+							)
+						) {
+							return "[REDACTED]";
+						}
+						if (value instanceof Error) {
+							return {
+								name: value.name,
+								message: value.message,
+								stack: value.stack
+									?.split("\n")
+									.map((line) => line.trim())
+									.join(" "),
+							};
+						}
+						return value;
+					},
+					2,
+				),
 			);
 		} catch (error) {
 			if (error instanceof Error) {
@@ -204,12 +281,12 @@ function serializeArg(arg: unknown): string {
 					// Handle stack overflow
 					return `[Complex Object: ${Object.prototype.toString.call(arg)}]`;
 				}
-				return `[Unserializable: ${error.message}]`;
+				return redactSensitiveText(`[Unserializable: ${error.message}]`);
 			}
 			return "[Unknown Error]";
 		}
 	}
-	return String(arg);
+	return redactSensitiveText(String(arg));
 }
 
 export function curryLog(initialText: string, level: LogLevel = "log") {
@@ -223,19 +300,35 @@ export function curryLog(initialText: string, level: LogLevel = "log") {
 			const logEntry: LogEntry = {
 				timestamp,
 				level,
-				message: `${initialText}: ${serializedArgs}`,
-				callerInfo,
+				message: redactSensitiveText(`${initialText}: ${serializedArgs}`),
+				callerInfo: redactSensitiveText(callerInfo),
+				// Attribution happens at log time, not flush time: the batch
+				// flush runs outside any runtime's execution context.
+				sink: sinkResolver ? sinkResolver() : null,
 			};
 
 			if (!logConfig.disableConsole) {
-				if (logConfig.allowStackTraces || level === 'debug' || level === 'log') {
-					console[level](formatLogEntry(logEntry));
+				const formattedEntry = formatLogEntry(logEntry);
+				if (level === "error") {
+					if (logConfig.allowStackTraces) {
+						console.error(formattedEntry);
+					} else {
+						console.error(
+							`%c${formattedEntry}`,
+							"color: #ff5555; background: rgba(255, 85, 85, 0.1); font-weight: normal; padding: 1px 4px; border-radius: 2px;",
+						);
+					}
+				} else if (level === "warn") {
+					if (logConfig.allowStackTraces) {
+						console.warn(formattedEntry);
+					} else {
+						console.warn(
+							`%c${formattedEntry}`,
+							"color: #ff8c00; background: rgba(255, 140, 0, 0.1); font-weight: normal; padding: 1px 4px; border-radius: 2px;",
+						);
+					}
 				} else {
-					const styles = {
-						warn: 'color: #ff8c00; background: rgba(255, 140, 0, 0.1); font-weight: normal; padding: 1px 4px; border-radius: 2px;',
-						error: 'color: #ff5555; background: rgba(255, 85, 85, 0.1); font-weight: normal; padding: 1px 4px; border-radius: 2px;'
-					};
-					console.log(`%c${formatLogEntry(logEntry)}`, styles[level]);
+					console.debug(formattedEntry);
 				}
 			}
 
@@ -390,20 +483,27 @@ export function createToast(notifier: INotifier) {
 }
 
 // ============================================================================
-// Metrics Integration (for obsidian-metrics plugin)
+// Metrics Integration (for the TSDB plugin)
 // ============================================================================
 
 import type {
 	IObsidianMetricsAPI,
+	IObsidianMetricsRootAPI,
 	MetricInstance,
 	ObsidianMetricsPlugin,
 } from "./types/obsidian-metrics";
+import type { DiskQueueMetrics } from "./DiskQueueMetrics";
+
+const PAGE_VISIBILITY_STATES = ["visible", "hidden", "prerender", "unloaded", "unknown"];
+
+export type NetworkDomain = "auth" | "api" | "relay" | "external";
+export type NetworkResult = "success" | "error";
 
 /**
- * Metrics for Relay - uses obsidian-metrics plugin if available, no-ops otherwise.
+ * Metrics for Relay - uses the TSDB plugin if available, no-ops otherwise.
  *
- * Uses event-based initialization to handle plugin load order. The obsidian-metrics
- * plugin emits 'obsidian-metrics:ready' when loaded, and metric creation is idempotent.
+ * Uses event-based initialization to handle plugin load order. The TSDB
+ * plugin emits 'tsdb:ready' when loaded, and metric creation is idempotent.
  */
 class RelayMetrics {
 	private dbSize: MetricInstance | null = null;
@@ -413,6 +513,12 @@ class RelayMetrics {
 	// Protocol IO
 	private protocolMessageCount: MetricInstance | null = null;
 	private protocolBytes: MetricInstance | null = null;
+
+	// Network requests
+	private networkRequests: MetricInstance | null = null;
+	private networkRequestDuration: MetricInstance | null = null;
+	private networkRequestBytes: MetricInstance | null = null;
+	private networkWebSocketConnections: MetricInstance | null = null;
 
 	// Wake queue
 	private wakeQueueSlots: MetricInstance | null = null;
@@ -429,19 +535,35 @@ class RelayMetrics {
 	private postieDelivery: MetricInstance | null = null;
 	private postieMailboxDepth: MetricInstance | null = null;
 	private postieDeliveries: MetricInstance | null = null;
+	private postieRecipientErrors: MetricInstance | null = null;
 
 	// BackgroundSync
 	private bgSyncOpSeconds: MetricInstance | null = null;
 	private bgSyncActive: MetricInstance | null = null;
 	private bgSyncQueueLength: MetricInstance | null = null;
 	private bgSyncOpsTotal: MetricInstance | null = null;
+	private bgSyncTickDelaySeconds: MetricInstance | null = null;
+	private bgSyncDrainSeconds: MetricInstance | null = null;
+	private bgSyncDrainItems: MetricInstance | null = null;
+	private bgSyncDrainOverBudget: MetricInstance | null = null;
+	private bgSyncSortSeconds: MetricInstance | null = null;
+	private bgSyncSortItems: MetricInstance | null = null;
+	private bgSyncItemAgeSeconds: MetricInstance | null = null;
+	private bgSyncRetriesTotal: MetricInstance | null = null;
+	private bgSyncRetryDelaySeconds: MetricInstance | null = null;
+	private bgSyncRetryLatenessSeconds: MetricInstance | null = null;
 	private documentRebuildsTotal: MetricInstance | null = null;
+
+	// Page visibility
+	private pageHidden: MetricInstance | null = null;
+	private pageVisibilityState: MetricInstance | null = null;
 
 	// Document sync
 	private documentUpdateEvents: MetricInstance | null = null;
 
 	/**
-	 * Initialize metrics from the API. Called when obsidian-metrics becomes available.
+	 * Initialize metrics from Relay's metric store. Called when the TSDB
+	 * plugin becomes available.
 	 * Safe to call multiple times - metric creation is idempotent.
 	 */
 	initializeFromAPI(api: IObsidianMetricsAPI): void {
@@ -472,6 +594,29 @@ class RelayMetrics {
 			name: "relay_protocol_bytes",
 			help: "Sync protocol bytes by type and direction",
 			labelNames: ["type", "direction"],
+		});
+
+		// Network requests
+		this.networkRequests = api.createCounter({
+			name: "relay_network_requests_total",
+			help: "Total Relay network requests by destination domain, transport, method, and result",
+			labelNames: ["domain", "transport", "method", "status_class", "result"],
+		});
+		this.networkRequestDuration = api.createHistogram({
+			name: "relay_network_request_duration_seconds",
+			help: "Relay network request duration by destination domain, transport, method, and result",
+			labelNames: ["domain", "transport", "method", "status_class", "result"],
+			buckets: [0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30],
+		});
+		this.networkRequestBytes = api.createCounter({
+			name: "relay_network_request_bytes",
+			help: "Relay network response bytes by destination domain, transport, method, and result",
+			labelNames: ["domain", "transport", "method", "status_class", "result"],
+		});
+		this.networkWebSocketConnections = api.createCounter({
+			name: "relay_network_websocket_connections_total",
+			help: "Relay WebSocket connection attempts by destination domain and result",
+			labelNames: ["domain", "result"],
 		});
 
 		// Wake queue
@@ -521,6 +666,10 @@ class RelayMetrics {
 			name: "relay_postie_deliveries_total",
 			help: "Total individual recipient deliveries",
 		});
+		this.postieRecipientErrors = api.createCounter({
+			name: "relay_postie_recipient_errors_total",
+			help: "Total recipient deliveries that threw",
+		});
 
 		// BackgroundSync
 		this.bgSyncOpSeconds = api.createHistogram({
@@ -544,11 +693,82 @@ class RelayMetrics {
 			help: "Total background sync operations by result",
 			labelNames: ["operation", "result"],
 		});
+		this.bgSyncTickDelaySeconds = api.createHistogram({
+			name: "relay_background_sync_tick_delay_seconds",
+			help: "BackgroundSync interval callback delay beyond its expected period",
+			labelNames: ["tick"],
+			buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60],
+		});
+		this.bgSyncDrainSeconds = api.createHistogram({
+			name: "relay_background_sync_drain_seconds",
+			help: "Synchronous BackgroundSync queue drain duration",
+			labelNames: ["operation"],
+			buckets: [0.001, 0.005, 0.01, 0.016, 0.033, 0.05, 0.1, 0.25, 0.5, 1],
+		});
+		this.bgSyncDrainItems = api.createHistogram({
+			name: "relay_background_sync_drain_items",
+			help: "Number of items started during one BackgroundSync queue drain",
+			labelNames: ["operation"],
+			buckets: [0, 1, 2, 3, 5, 10, 25, 50, 100],
+		});
+		this.bgSyncDrainOverBudget = api.createCounter({
+			name: "relay_background_sync_drain_over_budget_total",
+			help: "BackgroundSync drain passes that exceeded the foreground time budget",
+			labelNames: ["operation", "budget_ms"],
+		});
+		this.bgSyncSortSeconds = api.createHistogram({
+			name: "relay_background_sync_sort_seconds",
+			help: "BackgroundSync path sort duration",
+			labelNames: ["operation", "reason"],
+			buckets: [0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25],
+		});
+		this.bgSyncSortItems = api.createHistogram({
+			name: "relay_background_sync_sort_items",
+			help: "Number of items included in a BackgroundSync path sort",
+			labelNames: ["operation", "reason"],
+			buckets: [1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000],
+		});
+		this.bgSyncItemAgeSeconds = api.createHistogram({
+			name: "relay_background_sync_item_age_seconds",
+			help: "Time a BackgroundSync item spent queued before starting",
+			labelNames: ["operation", "intent"],
+			buckets: [0.001, 0.01, 0.1, 0.5, 1, 2, 5, 10, 30, 60, 300],
+		});
+		this.bgSyncRetriesTotal = api.createCounter({
+			name: "relay_background_sync_retries_total",
+			help: "BackgroundSync retry attempts scheduled",
+			labelNames: ["operation", "reason", "attempt"],
+		});
+		this.bgSyncRetryDelaySeconds = api.createHistogram({
+			name: "relay_background_sync_retry_delay_seconds",
+			help: "Requested BackgroundSync retry backoff delay",
+			labelNames: ["operation", "reason"],
+			buckets: [0.1, 0.5, 1, 2, 5, 10, 30, 60],
+		});
+		this.bgSyncRetryLatenessSeconds = api.createHistogram({
+			name: "relay_background_sync_retry_lateness_seconds",
+			help: "Time between scheduled retry deadline and actual retry start",
+			labelNames: ["operation", "reason"],
+			buckets: [0.001, 0.01, 0.1, 0.5, 1, 2, 5, 10, 30, 60, 300],
+		});
+		api.clearMetric("relay_document_rebuilds_total");
 		this.documentRebuildsTotal = api.createCounter({
 			name: "relay_document_rebuilds_total",
 			help: "Total document rebuild and GUID remap operations by result",
-			labelNames: ["operation", "result"],
+			labelNames: ["folder", "operation", "result"],
 		});
+
+		// Page visibility
+		this.pageHidden = api.createGauge({
+			name: "relay_page_hidden",
+			help: "Whether document.hidden reports the page as hidden",
+		});
+		this.pageVisibilityState = api.createGauge({
+			name: "relay_page_visibility_state",
+			help: "Current document.visibilityState as a one-hot gauge",
+			labelNames: ["state"],
+		});
+		this.recordPageVisibility();
 
 		// Document sync
 		this.documentUpdateEvents = api.createCounter({
@@ -570,6 +790,40 @@ class RelayMetrics {
 	recordProtocolMessage(type: "sync" | "event" | "subdoc_index", direction: "in" | "out", bytes: number): void {
 		this.protocolMessageCount?.labels({ type, direction }).inc();
 		this.protocolBytes?.labels({ type, direction }).inc(bytes);
+	}
+
+	recordNetworkRequest(
+		domain: NetworkDomain,
+		transport: "http",
+		method: string,
+		status: number | undefined,
+		durationSeconds: number,
+		responseBytes: number,
+		result: NetworkResult,
+	): void {
+		const normalizedMethod = method.toUpperCase();
+		const statusClass = status === undefined
+			? "exception"
+			: `${Math.floor(status / 100)}xx`;
+		const labels = {
+			domain,
+			transport,
+			method: normalizedMethod,
+			status_class: statusClass,
+			result,
+		};
+		this.networkRequests?.labels(labels).inc();
+		this.networkRequestDuration?.labels(labels).observe(durationSeconds);
+		if (responseBytes > 0) {
+			this.networkRequestBytes?.labels(labels).inc(responseBytes);
+		}
+	}
+
+	recordNetworkWebSocketConnection(
+		domain: NetworkDomain,
+		result: "attempt" | "connected" | "closed" | "error" | "reconnect",
+	): void {
+		this.networkWebSocketConnections?.labels({ domain, result }).inc();
 	}
 
 	setWakeQueueSlots(folderGuid: string, used: number, pending: number, total: number): void {
@@ -614,6 +868,10 @@ class RelayMetrics {
 		this.postieDeliveries?.inc();
 	}
 
+	incPostieRecipientErrors(): void {
+		this.postieRecipientErrors?.inc();
+	}
+
 	observeBgSyncOp(operation: "sync" | "download", durationSeconds: number): void {
 		this.bgSyncOpSeconds?.labels({ operation }).observe(durationSeconds);
 	}
@@ -630,37 +888,150 @@ class RelayMetrics {
 		this.bgSyncOpsTotal?.labels({ operation, result }).inc();
 	}
 
+	observeBgSyncTickDelay(tick: "queue" | "folder_poll", delaySeconds: number): void {
+		this.bgSyncTickDelaySeconds?.labels({ tick }).observe(delaySeconds);
+	}
+
+	observeBgSyncDrain(
+		operation: "sync" | "download",
+		durationSeconds: number,
+		itemsStarted: number,
+		budgetMs: number,
+	): void {
+		this.bgSyncDrainSeconds?.labels({ operation }).observe(durationSeconds);
+		this.bgSyncDrainItems?.labels({ operation }).observe(itemsStarted);
+		if (durationSeconds * 1000 > budgetMs) {
+			this.bgSyncDrainOverBudget?.labels({
+				operation,
+				budget_ms: String(budgetMs),
+			}).inc();
+		}
+	}
+
+	observeBgSyncSort(
+		operation: "sync" | "download",
+		reason: "enqueue" | "retry" | "batch" | "group",
+		items: number,
+		durationSeconds: number,
+	): void {
+		this.bgSyncSortSeconds?.labels({ operation, reason }).observe(durationSeconds);
+		this.bgSyncSortItems?.labels({ operation, reason }).observe(items);
+	}
+
+	observeBgSyncItemAge(
+		operation: "sync" | "download",
+		intent: "sync" | "upload" | "lca-backfill" | "download",
+		ageSeconds: number,
+	): void {
+		this.bgSyncItemAgeSeconds?.labels({ operation, intent }).observe(ageSeconds);
+	}
+
+	recordBgSyncRetry(
+		operation: "sync" | "download",
+		reason: "provider" | "s3",
+		attempt: number,
+		delaySeconds: number,
+	): void {
+		this.bgSyncRetriesTotal?.labels({
+			operation,
+			reason,
+			attempt: String(attempt),
+		}).inc();
+		this.bgSyncRetryDelaySeconds?.labels({ operation, reason }).observe(delaySeconds);
+	}
+
+	observeBgSyncRetryLateness(
+		operation: "sync" | "download",
+		reason: "provider" | "s3",
+		latenessSeconds: number,
+	): void {
+		this.bgSyncRetryLatenessSeconds?.labels({ operation, reason }).observe(latenessSeconds);
+	}
+
 	incDocumentRebuild(
+		folderGuid: string,
 		operation: "rebuild" | "remap",
 		result: "started" | "completed" | "deferred" | "failed",
 	): void {
-		this.documentRebuildsTotal?.labels({ operation, result }).inc();
+		this.documentRebuildsTotal?.labels({ folder: folderGuid, operation, result }).inc();
 	}
 
 	recordDocumentUpdateEvent(stage: "received" | "applied" | "catchup", folderGuid: string): void {
 		this.documentUpdateEvents?.labels({ stage, folder: folderGuid }).inc();
 	}
+
+	recordPageVisibility(): void {
+		if (typeof document === "undefined") return;
+		const visibilityState = document.visibilityState || "unknown";
+		this.pageHidden?.set(document.hidden ? 1 : 0);
+		for (const state of new Set([...PAGE_VISIBILITY_STATES, visibilityState])) {
+			this.pageVisibilityState?.labels({ state }).set(state === visibilityState ? 1 : 0);
+		}
+	}
 }
 
 /**
  * Initialize metrics integration with Obsidian app.
- * Sets up event listener for obsidian-metrics:ready and checks if already available.
+ * Sets up event listener for tsdb:ready and checks if already available.
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function initializeMetrics(app: any, registerEvent: (eventRef: any) => void): void {
+export function initializeMetrics(
+	app: App,
+	registerEvent: (eventRef: EventRef) => void,
+	registerDomEvent?: (
+		el: Document,
+		type: "visibilitychange",
+		callback: () => void,
+	) => void,
+	diskQueue?: DiskQueueMetrics,
+): void {
+	// Relay records under the "relay" job in the TSDB store. A plugin with
+	// a mismatched API surface must degrade to no-op metrics, never break
+	// plugin load.
+	const tryInitialize = (api: IObsidianMetricsRootAPI) => {
+		try {
+			if (typeof api?.getStore !== "function") {
+				console.warn(
+					"[RelayMetrics] installed metrics plugin lacks the getStore API; metrics disabled",
+				);
+				return;
+			}
+			const store = api.getStore("relay", {
+				displayName: "Relay",
+				description:
+					"Sync engine metrics: document storage, protocol IO, network requests, and the Obsidian disk queue.",
+			});
+			metrics.initializeFromAPI(store);
+			diskQueue?.initializeFromAPI(store);
+		} catch (e) {
+			console.warn(
+				"[RelayMetrics] metrics initialization failed; metrics disabled",
+				e,
+			);
+		}
+	};
+
 	// Listen for metrics API becoming available (or re-initializing after reload)
 	registerEvent(
-		app.workspace.on("obsidian-metrics:ready", (api: IObsidianMetricsAPI) => {
-			metrics.initializeFromAPI(api);
+		app.workspace.on("tsdb:ready", (api: IObsidianMetricsRootAPI) => {
+			tryInitialize(api);
 		})
 	);
+	if (registerDomEvent && typeof document !== "undefined") {
+		registerDomEvent(document, "visibilitychange", () => {
+			metrics.recordPageVisibility();
+		});
+		metrics.recordPageVisibility();
+	}
 
-	// Also try to get it immediately in case metrics plugin loaded first
-	const metricsPlugin = app.plugins?.plugins?.["obsidian-metrics"] as
+	// Also try to get it immediately in case the metrics plugin loaded first
+	const pluginRegistry = app as unknown as {
+		plugins?: { plugins?: Record<string, unknown> };
+	};
+	const metricsPlugin = pluginRegistry.plugins?.plugins?.["tsdb"] as
 		| ObsidianMetricsPlugin
 		| undefined;
 	if (metricsPlugin?.api) {
-		metrics.initializeFromAPI(metricsPlugin.api);
+		tryInitialize(metricsPlugin.api);
 	}
 }
 
@@ -689,6 +1060,8 @@ let hsmTimeProvider: TimeProvider | null = null;
 let hsmFlushIntervalId: number | null = null;
 let hsmBootId: string | null = null;
 const hsmBuffer: string[] = [];
+const HSM_RECENT_CACHE_LIMIT = 10;
+const hsmRecentEntries = new Map<string, string[]>();
 
 function generateBootId(): string {
 	const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -713,6 +1086,7 @@ export function initializeHSMRecording(
 	hsmRecordingFile = logFilePath;
 	hsmTimeProvider = timeProvider;
 	hsmBootId = generateBootId();
+	hsmRecentEntries.clear();
 	if (config) {
 		Object.assign(hsmRecordingConfig, config);
 	}
@@ -732,16 +1106,28 @@ export async function stopHSMRecording(): Promise<void> {
 	hsmFileAdapter = null;
 	hsmTimeProvider = null;
 	hsmBootId = null;
+	hsmRecentEntries.clear();
 }
 
 /**
- * Record an HSM entry. Called by the E2ERecordingBridge onEntry callback.
+ * Record a diagnostic HSM entry.
  * Adds boot ID to each entry for session grouping.
  */
 export function recordHSMEntry(entry: object): void {
 	if (!hsmRecordingFile || !hsmBootId) return;
-	const entryWithBoot = { ...entry, boot: hsmBootId };
-	hsmBuffer.push(JSON.stringify(entryWithBoot));
+	const entryWithBoot = { ...entry, boot: hsmBootId } as Record<string, unknown>;
+	const serialized = JSON.stringify(entryWithBoot);
+	hsmBuffer.push(serialized);
+
+	const guid = entryWithBoot.guid;
+	if (typeof guid === "string") {
+		const recent = hsmRecentEntries.get(guid) ?? [];
+		recent.push(serialized);
+		if (recent.length > HSM_RECENT_CACHE_LIMIT) {
+			recent.splice(0, recent.length - HSM_RECENT_CACHE_LIMIT);
+		}
+		hsmRecentEntries.set(guid, recent);
+	}
 }
 
 /**
@@ -853,7 +1239,7 @@ export async function getHSMBootEntries(): Promise<object[]> {
 
 			for (const line of lines) {
 				try {
-					const entry = JSON.parse(line);
+					const entry = JSON.parse(line) as { boot?: string };
 					if (entry.boot === hsmBootId) {
 						entries.push(entry);
 					}
@@ -879,12 +1265,17 @@ export async function getHSMBootEntries(): Promise<object[]> {
 
 /**
  * Get the most recent HSM recording entries for a specific document.
- * Reads files in reverse order (newest first) and stops once limit is reached.
- * Much more efficient than getBootEntries() when you only need a few entries.
+ * Inspector-sized requests use a bounded current-boot cache. Larger diagnostic
+ * requests read files in reverse order and stop once the limit is reached.
  */
 export async function getRecentEntries(guid: string, limit: number = 10): Promise<object[]> {
-	if (!hsmBootId) {
+	if (!hsmBootId || limit <= 0) {
 		return [];
+	}
+	if (limit <= HSM_RECENT_CACHE_LIMIT) {
+		return (hsmRecentEntries.get(guid) ?? [])
+			.slice(-limit)
+			.map((line) => JSON.parse(line) as object);
 	}
 
 	const results: object[] = [];

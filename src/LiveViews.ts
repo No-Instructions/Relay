@@ -1,4 +1,5 @@
-import type { Extension } from "@codemirror/state";
+import { type Extension } from "@codemirror/state";
+import { conflictSideNames } from "./differ/conflictNames";
 import { EditorView } from "@codemirror/view";
 import {
 	App,
@@ -12,8 +13,11 @@ import {
 	type CachedMetadata,
 } from "obsidian";
 import ViewActions from "src/components/ViewActions.svelte";
+import { ReaderModeAction } from "./ui/ReaderModeAction";
+import { ReaderInteractionGuard } from "./ui/ReaderInteractionGuard";
+import { mountComponent, type MountedComponent } from "src/ui/svelteHost.svelte";
 import * as Y from "yjs";
-import { Document } from "./Document";
+import { Document, isDocument } from "./Document";
 import type { EditorViewRef } from "./merge-hsm/types";
 import type { ConnectionState } from "./HasProvider";
 import { LoginManager } from "./LoginManager";
@@ -21,6 +25,9 @@ import NetworkStatus from "./NetworkStatus";
 import { SharedFolder, SharedFolders } from "./SharedFolder";
 import { curryLog, HasLogging, RelayInstances, metrics } from "./debug";
 import { Banner } from "./ui/Banner";
+import { restoreBeforeUnload, sessionOf } from "./conflict-note/editorSession";
+import { openStashReview } from "./stash-review/StashReviewNote";
+import { prepareStashReview } from "./stash-review/session";
 import { HSMEditorPlugin } from "./merge-hsm/integration/HSMEditorPlugin";
 import {
 	yRemoteSelections,
@@ -33,16 +40,32 @@ import {
 } from "./y-codemirror.next/UserAttributionPlugin";
 import { InvalidLinkPlugin } from "./markdownView/InvalidLinkExtension";
 import * as Differ from "./differ/differencesView";
-import type { CanvasView } from "./CanvasView";
+import { iterateCanvasViews, type CanvasView } from "./CanvasView";
 import { isCanvas, type Canvas } from "./Canvas";
 import { CanvasPlugin } from "./CanvasPlugin";
-import { LiveNode } from "./y-codemirror.next/LiveNodePlugin";
+import { CanvasPresencePlugin } from "./canvas-presence";
+import { ANONYMOUS_PROFILE_NAME } from "./User";
 import { flags } from "./flagManager";
-import { AwarenessViewPlugin } from "./AwarenessViewPlugin";
+import { accessModeCompartment, configureAccessMode } from "./readOnlyEditorState";
+import { finishMarkdownModeChanges, requestedMarkdownMode, setMarkdownViewMode } from "./markdownViewMode";
+import { getPatcher } from "./Patcher";
+import { notSyncedPillState, type NotSyncedPillState } from "./notSyncedState";
+import {
+	AwarenessViewPlugin,
+	resolveMarkdownAwarenessAnchor,
+} from "./AwarenessViewPlugin";
 import { TextFileViewPlugin } from "./TextViewPlugin";
+import {
+	iterateTextFileViews,
+	type TextViewRegistry,
+} from "./TextViewRegistry";
 import { ViewHookPlugin } from "./plugins/ViewHookPlugin";
 import { DiskBuffer } from "./DiskBuffer";
 import { trackPromise } from "./trackPromise";
+import { isDocumentDestroyedError } from "./DocumentDestroyedError";
+import { trackAsyncCleanup } from "./reloadUtils";
+import { transitionViewsOffline } from "./offlineViews";
+import type { ObsidianCanvas } from "src/CanvasView";
 
 /**
  * Access the LiveViewManager singleton via the Obsidian plugin registry.
@@ -54,52 +77,19 @@ export function getConnectionManager(
 ): LiveViewManager | null {
 	const fileInfo = editor.state.field(editorInfoField, false);
 	return (
-		(fileInfo as any)?.app?.plugins?.plugins?.["system3-relay"]?._liveViews ??
-		null
+		(fileInfo as unknown as {
+			app?: {
+				plugins?: {
+					plugins?: Record<string, { _liveViews?: LiveViewManager }>;
+				};
+			};
+		} | undefined)?.app?.plugins?.plugins?.["system3-relay"]?._liveViews ?? null
 	);
 }
 
 export type DocumentViewer = WorkspaceLeaf | symbol;
 
 const BACKGROUND_CONNECTIONS = 3;
-
-function iterateCanvasViews(
-	workspace: Workspace,
-	fn: (leaf: CanvasView) => void,
-) {
-	workspace.iterateAllLeaves((leaf) => {
-		if (leaf.view.getViewType() === "canvas") {
-			fn(leaf.view as unknown as CanvasView);
-		}
-	});
-}
-
-function iterateTextFileViews(
-	workspace: Workspace,
-	fn: (leaf: TextFileView) => void,
-) {
-	const ALLOWED_TEXT_FILE_VIEWS = ["markdown", "kanban"];
-	const allLeaves: any[] = [];
-
-	workspace.iterateAllLeaves((leaf) => {
-		allLeaves.push({
-			viewType: leaf.view?.getViewType?.() || "unknown",
-			filePath: (leaf.view as any)?.file?.path || "no-file",
-			isTextFileView: leaf.view instanceof TextFileView,
-			leafType: leaf.view.constructor.name,
-		});
-	});
-
-	workspace.iterateAllLeaves((leaf) => {
-		if (leaf.view instanceof TextFileView) {
-			const viewType = leaf.view.getViewType();
-			if (viewType === "canvas") return;
-			if (ALLOWED_TEXT_FILE_VIEWS.includes(viewType)) {
-				fn(leaf.view);
-			}
-		}
-	});
-}
 
 function ViewsetsEqual(vs1: S3View[], vs2: S3View[]): boolean {
 	if (vs1.length !== vs2.length) {
@@ -117,22 +107,121 @@ function ViewsetsEqual(vs1: S3View[], vs2: S3View[]): boolean {
 	return true;
 }
 
+function refreshLeafViewForUnload(
+	leaf: WorkspaceLeaf | undefined,
+	options: {
+		file?: TFile | null;
+		filePath?: string;
+		label: string;
+		mode?: string;
+	},
+): void {
+	const rawLeaf:
+		| (WorkspaceLeaf & {
+				view?: { getMode?: () => string };
+				rebuildView?: () => Promise<void>;
+			})
+		| undefined = leaf;
+	if (!rawLeaf) return;
+
+	const cleanup = (async () => {
+		const viewState = rawLeaf.getViewState?.();
+		if (
+			viewState?.type === "markdown" &&
+			options.file &&
+			typeof rawLeaf.setViewState === "function" &&
+			typeof rawLeaf.openFile === "function"
+		) {
+			try {
+				await rawLeaf.setViewState({ type: "empty", state: {} }, { focus: false });
+				await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+				await rawLeaf.openFile(options.file, { active: false });
+				await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+
+				if (options.mode && rawLeaf.view?.getMode?.() !== options.mode) {
+					const currentState = rawLeaf.getViewState?.() ?? viewState;
+					await rawLeaf.setViewState(
+						{
+							...currentState,
+							state: {
+								...(currentState.state ?? {}),
+								file: options.filePath ?? options.file.path,
+								mode: options.mode,
+							},
+						},
+						{ focus: false },
+					);
+					await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+				}
+			} catch (error) {
+				try {
+					await rawLeaf.setViewState(viewState, { focus: false });
+				} catch {
+					// Best-effort restore; preserve the original failure for logging.
+				}
+				throw error;
+			}
+			return;
+		}
+
+		const result = rawLeaf.rebuildView?.();
+		if (result && typeof result.then === "function") {
+			await result;
+		}
+	})();
+
+	trackAsyncCleanup(cleanup, options.label);
+}
+
 export interface S3View {
 	view: TextFileView | CanvasView;
 	release: () => void;
 	attach: () => Promise<S3View>;
-	// eslint-disable-next-line -- Relay document model, not DOM global.
 	document: Document | Canvas | null;
 	destroy: () => void;
 	canConnect: boolean;
 	offlineBanner?: () => () => void;
 }
 
+export class NotSyncedView implements S3View {
+	document = null;
+	canConnect = false;
+	private banner?: Banner;
+
+	constructor(
+		public view: TextFileView | CanvasView,
+		public readonly status: NotSyncedPillState,
+		private folder: SharedFolder,
+	) {}
+
+	attach(): Promise<S3View> {
+		const readOnlyFolder = this.status.reason === "read-only-folder";
+		const kind = this.view instanceof MarkdownView ? "note" : "file";
+		this.banner ??= new Banner(this.view, {
+			short: "Not synced",
+			long: `${readOnlyFolder ? "is read-only" : this.status.label} — this ${kind} will not be synced`,
+			context: readOnlyFolder ? {
+				name: this.folder.name,
+				icon: this.folder.remote ? (this.folder.remote.private ? "folder-lock" : "folder") : "layers",
+			} : undefined,
+		}, undefined, "relay-not-synced");
+		return Promise.resolve(this);
+	}
+
+	release(): void {
+		this.banner?.destroy();
+		this.banner = undefined;
+	}
+
+	destroy(): void {
+		this.release();
+	}
+}
+
 export class LoggedOutView implements S3View {
 	view: TextFileView | CanvasView;
 	login: () => Promise<boolean>;
 	banner?: Banner;
-	// eslint-disable-next-line -- Relay document model, not DOM global.
 	document = null;
 	canConnect = false;
 
@@ -149,11 +238,13 @@ export class LoggedOutView implements S3View {
 	}
 
 	attach(): Promise<S3View> {
-		this.banner = new Banner(
+		this.banner ??= new Banner(
 			this.view,
 			{ short: "Login to Relay", long: "Login to enable Live edits" },
 			async () => {
-				return await this.login();
+				const loggedIn = await this.login();
+				if (loggedIn) this.release();
+				return loggedIn;
 			},
 		);
 		return Promise.resolve(this);
@@ -161,12 +252,12 @@ export class LoggedOutView implements S3View {
 
 	release() {
 		this.banner?.destroy();
+		this.banner = undefined;
 	}
 
 	destroy() {
-		this.banner?.destroy();
-		this.banner = undefined;
-		this.view = null as any;
+		this.release();
+		this.view = null as unknown as typeof this.view;
 	}
 }
 
@@ -197,14 +288,17 @@ export class RelayCanvasView implements S3View {
 	shouldConnect: boolean;
 	canConnect: boolean;
 	plugin?: CanvasPlugin;
-	// eslint-disable-next-line -- Relay document model, not DOM global.
 	document: Canvas;
 
-	private _viewActions?: ViewActions;
+	private _viewActions?: MountedComponent;
 	private offConnectionStatusSubscription?: () => void;
 	private _parent: LiveViewManager;
 	private _banner?: Banner;
+	private _offlineBanner?: Banner;
+	private _offOfflineOnline?: () => void;
 	private _awarenessPlugin?: AwarenessViewPlugin;
+	private _presencePlugin?: CanvasPresencePlugin;
+	private _lockViewer?: DocumentViewer;
 	tracking: boolean;
 
 	constructor(
@@ -227,41 +321,42 @@ export class RelayCanvasView implements S3View {
 		}
 	}
 
-	toggleConnection() {
-		this.shouldConnect = !this.shouldConnect;
-		if (this.shouldConnect) {
-			this.canvas.connect().then((connected) => {
-				if (!connected) {
-					// If we couldn't connect, ensure their next press tries again.
-					this.shouldConnect = false;
-				}
-			});
-		} else {
-			this.canvas.disconnect();
-		}
-	}
-
 	toggleLocalOnly() {
-		this.toggleConnection();
+		const wasDraft = this.canvas.isDraft;
+		this.canvas.setLocalOnly(!wasDraft);
+		if (wasDraft && !this.canvas.connected) {
+			void this.canvas.connect();
+		}
 	}
 
 	offlineBanner(): () => void {
-		if (this.shouldConnect) {
-			const banner = new Banner(
+		if (!this.shouldConnect) return () => {};
+		if (!this._offlineBanner) {
+			this._offlineBanner = new Banner(
 				this.view,
 				{ short: "Offline", long: "You're offline -- click to reconnect" },
 				async () => {
-					this._parent.networkStatus.checkStatus();
+					void this._parent.networkStatus.checkStatus();
 					this.connect();
-					return this._parent.networkStatus.online;
+					const online = this._parent.networkStatus.online;
+					if (online) this.clearOfflineBanner();
+					return online;
 				},
+				{ priority: 0 },
 			);
-			this._parent.networkStatus.onceOnline(() => {
+			this._offOfflineOnline = this._parent.networkStatus.onceOnline(() => {
+				this.clearOfflineBanner();
 				this.connect();
-				banner.destroy();
 			});
 		}
-		return () => {};
+		return () => this.clearOfflineBanner();
+	}
+
+	private clearOfflineBanner(): void {
+		this._offOfflineOnline?.();
+		this._offOfflineOnline = undefined;
+		this._offlineBanner?.destroy();
+		this._offlineBanner = undefined;
 	}
 
 	setConnectionDot(): void {
@@ -273,36 +368,42 @@ export class RelayCanvasView implements S3View {
 				if (this.offConnectionStatusSubscription) {
 					this.offConnectionStatusSubscription();
 				}
-				this._viewActions = new ViewActions({
+				this._viewActions = mountComponent(ViewActions, {
 					target: viewActionsElement,
-					anchor: viewActionsElement.firstChild as Element,
+					anchor: viewActionsElement.firstChild,
 					props: {
 						view: this,
 						state: this.canvas.state,
 						remote: this.canvas.sharedFolder.remote,
-						tracking: this.tracking,
-						enableDraftMode: flags().enableDraftMode,
+						draftMode: this.canvas.isDraft,
+						folderConnected: this.canvas.sharedFolder.connected,
+						pendingOutbound: this.canvas.pendingOutbound,
+						pendingInbound: this.canvas.pendingInbound,
 					},
 				});
 				this.offConnectionStatusSubscription = this.canvas.subscribe(
 					viewActionsElement,
 					(state: ConnectionState) => {
-						this._viewActions?.$set({
+						this._viewActions?.set({
 							view: this,
 							state: state,
 							remote: this.canvas.sharedFolder.remote,
-							tracking: this.tracking,
-							enableDraftMode: flags().enableDraftMode,
+							draftMode: this.canvas.isDraft,
+							folderConnected: this.canvas.sharedFolder.connected,
+							pendingOutbound: this.canvas.pendingOutbound,
+							pendingInbound: this.canvas.pendingInbound,
 						});
 					},
 				);
 			}
-			this._viewActions.$set({
+			this._viewActions.set({
 				view: this,
 				state: this.canvas.state,
 				remote: this.canvas.sharedFolder.remote,
-				tracking: this.tracking,
-				enableDraftMode: flags().enableDraftMode,
+				draftMode: this.canvas.isDraft,
+				folderConnected: this.canvas.sharedFolder.connected,
+				pendingOutbound: this.canvas.pendingOutbound,
+				pendingInbound: this.canvas.pendingInbound,
 			});
 		}
 	}
@@ -324,7 +425,8 @@ export class RelayCanvasView implements S3View {
 
 	attach(): Promise<RelayCanvasView> {
 		// can be called multiple times, whereas release is only ever called once
-		this.canvas.userLock = true;
+		this._lockViewer = this._lockViewer ?? this.view.leaf ?? Symbol(`canvas:${this.canvas.path}`);
+		this._parent.acquireCanvasLock(this.canvas, this._lockViewer);
 
 		// Add CSS class to indicate this view should have live editing
 		this.view.containerEl.addClass("relay-live-editor");
@@ -335,6 +437,20 @@ export class RelayCanvasView implements S3View {
 			this.plugin = new CanvasPlugin(this._parent, this);
 		}
 
+		const presenceEnabled = flags().enableCanvasPresence;
+		if (!this._presencePlugin && presenceEnabled) {
+			this._presencePlugin = new CanvasPresencePlugin(this.view, this.canvas, {
+				resolveName: (user) =>
+					flags().enableStreamerMode
+						? ANONYMOUS_PROFILE_NAME
+						: user?.name || ANONYMOUS_PROFILE_NAME,
+			});
+		} else if (this._presencePlugin && !presenceEnabled) {
+			// The flag was turned off while the canvas was open.
+			this._presencePlugin.destroy();
+			this._presencePlugin = undefined;
+		}
+
 		if (!this._awarenessPlugin) {
 			const viewEl = this.view.containerEl;
 			this._awarenessPlugin = new AwarenessViewPlugin(
@@ -342,18 +458,19 @@ export class RelayCanvasView implements S3View {
 					view: this.view,
 					doc: this.canvas,
 					resolveAnchor: (containerEl) => {
-						const viewContent = containerEl.querySelector(
-							".view-content",
-						) as HTMLElement | null;
+						const viewContent =
+							containerEl.querySelector<HTMLElement>(".view-content");
 						return viewContent
 							? { anchor: viewContent, position: "afterbegin" }
 							: null;
 					},
 					vertical: true,
+					locateUser: presenceEnabled
+						? (userId) => this._presencePlugin?.locateUser(userId) ?? false
+						: undefined,
 					configureContainer: (el) => {
-						const controls = viewEl.querySelector(
-							".canvas-controls",
-						) as HTMLElement | null;
+						const controls =
+							viewEl.querySelector<HTMLElement>(".canvas-controls");
 						const gap = 12;
 						const top = controls
 							? controls.offsetTop + controls.offsetHeight + gap
@@ -368,8 +485,8 @@ export class RelayCanvasView implements S3View {
 			);
 		}
 
-		return new Promise((resolve) => {
-			return trackPromise(
+		return new Promise((resolve, reject) => {
+			void trackPromise(
 				`canvasView:whenReady:${this.canvas.guid}`,
 				this.canvas.whenReady(),
 			)
@@ -386,14 +503,20 @@ export class RelayCanvasView implements S3View {
 					}
 					resolve(this);
 				})
-				.catch(() => {
+				.catch((error) => {
+					if (isDocumentDestroyedError(error)) {
+						this.release();
+						reject(error);
+						return;
+					}
 					this.offlineBanner();
+					resolve(this);
 				});
 		});
 	}
 
 	connect() {
-		this.canvas.connect();
+		void this.canvas.connect();
 	}
 
 	release() {
@@ -404,48 +527,77 @@ export class RelayCanvasView implements S3View {
 
 		this.plugin?.destroy();
 		this.plugin = undefined;
+		this._presencePlugin?.destroy();
+		this._presencePlugin = undefined;
 		this._awarenessPlugin?.destroy();
 		this._awarenessPlugin = undefined;
-		this._viewActions?.$destroy();
+		this._viewActions?.destroy();
 		this._viewActions = undefined;
+		this.clearOfflineBanner();
 		this._banner?.destroy();
 		this._banner = undefined;
 		if (this.offConnectionStatusSubscription) {
 			this.offConnectionStatusSubscription();
 			this.offConnectionStatusSubscription = undefined;
 		}
-		this.canvas.disconnect();
-		this.canvas.releaseLock();
+		// Another pane may still show this canvas; only the last viewer
+		// releases the machine lock and the connection.
+		const viewer =
+			this._lockViewer ?? this.view.leaf ?? Symbol(`canvas:${this.canvas.path}`);
+		const stillHeld = this._parent.releaseCanvasLock(this.canvas, viewer);
+		if (!stillHeld) {
+			this.canvas.disconnect();
+		}
 	}
 
 	destroy() {
 		this.plugin?.destroy();
-		this.plugin = null as any;
+		this.plugin = null as unknown as typeof this.plugin;
 		this.release();
 		this.clearViewActions();
-		(this.view.leaf as any).rebuildView?.();
-		this._parent = null as any;
-		this.view = null as any;
-		this.canvas = null as any;
+		refreshLeafViewForUnload(this.view.leaf, {
+			file: this.view.file,
+			filePath: this.view.file?.path,
+			label: `canvasView:refreshLeaf:${this.canvas.guid}`,
+		});
+		this._parent = null as unknown as typeof this._parent;
+		this.view = null as unknown as typeof this.view;
+		this.canvas = null as unknown as typeof this.canvas;
 	}
 }
+
+/** Per-view CM6 compartment: empty for write access, non-editable for read. */
+export { accessModeCompartment } from "./readOnlyEditorState";
 
 export class LiveView<ViewType extends TextFileView>
 	extends HasLogging
 	implements S3View
 {
 	view: ViewType;
-	// eslint-disable-next-line -- Relay document model, not DOM global.
 	document: Document;
 	shouldConnect: boolean;
 	canConnect: boolean;
 	private _plugin?: TextFileViewPlugin;
 	private _viewHookPlugin?: ViewHookPlugin;
 
-	private _viewActions?: ViewActions;
+	private _viewActions?: MountedComponent;
 	private offConnectionStatusSubscription?: () => void;
 	private _parent: LiveViewManager;
 	private _banner?: Banner;
+	private _offlineBanner?: Banner;
+	private _offOfflineOnline?: () => void;
+	private _forkNotice?: Banner;
+	private _readOnlyBanner?: Banner;
+	private _readerModeAction?: ReaderModeAction;
+	private _readerModeInstalled = false;
+	private _readerInteractionGuard?: ReaderInteractionGuard;
+	private _offAccessStatus?: () => void;
+	private _offPermissions?: () => void;
+	private _previousMarkdownMode?: "preview" | "source";
+	private _offMarkdownState?: () => void;
+	private _leavingMarkdownFile = false;
+	/** Last access mode observed by the editor UX edge detector. */
+	private _lastEditableReading: boolean | null = null;
 	_tracking: boolean;
 	private _awarenessPlugin?: AwarenessViewPlugin;
 	private _hsmStateUnsubscribe?: () => void;
@@ -473,37 +625,63 @@ export class LiveView<ViewType extends TextFileView>
 		}
 	}
 
-	toggleConnection() {
-		this.shouldConnect = !this.shouldConnect;
-		if (this.shouldConnect) {
-			this.document.connect().then((connected) => {
-				if (!connected) {
-					// If we couldn't connect, ensure their next press tries again.
-					this.shouldConnect = false;
-				}
-			});
-		} else {
-			this.document.disconnect();
-		}
-	}
-
 	toggleLocalOnly() {
 		const hsm = this.document.hsm;
 		if (hsm) {
-			const wasLocalOnly = hsm.isLocalOnly;
-			hsm.setLocalOnly(!wasLocalOnly);
-			if (wasLocalOnly && !this.document.connected) {
-				this.document.connect();
+			const wasDraft = this.document.isDraft;
+			this.document.setDraftMode(!wasDraft);
+			if (wasDraft && !this.document.connected) {
+				void this.document.connect();
 			}
-			this.attach();
+			void this.attach().catch((error) => {
+				this.warn("toggleLocalOnly attach failed", error);
+			});
 		}
 	}
 
 	public get tracking() {
 		if (this.document?.hsm) {
-			return this.document.hsm.state.statePath === "active.tracking";
+			return this.document.hsm.statePath === "active.tracking";
 		}
 		return this._tracking;
+	}
+
+	/** Whether the machine is in a read state. */
+	public get reading() {
+		const statePath = this.document?.hsm?.statePath;
+		return statePath === "active.reading" || statePath === "active.reading.repairing";
+	}
+
+	private reconcileAccessModeBanners(statePath: string): void {
+		if (this._released || this._leavingMarkdownFile) return;
+		const showForkNotice =
+			statePath.startsWith("active.reading") &&
+			(this.document.hsm?.hasFork() ?? false);
+
+		// A preserved-edits notice owns the Reader slot until its fork clears.
+		if (!showForkNotice && this._forkNotice) {
+			this._forkNotice.destroy();
+			this._forkNotice = undefined;
+		}
+
+		const isConflict = statePath.includes("conflict");
+		if (isConflict && !this._banner) {
+			this.log("[LiveView] HSM entered conflict state, showing merge banner");
+			this.mergeBanner();
+		} else if (!isConflict && this._banner) {
+			this.log("[LiveView] HSM exited conflict state, hiding merge banner");
+			this._banner.destroy();
+			this._banner = undefined;
+		}
+
+		if (showForkNotice && !this._forkNotice) {
+			this.log("[LiveView] read mode with preserved fork, showing notice");
+			this.preservedEditsBanner();
+		}
+	}
+
+	public get live() {
+		return this.tracking || this.reading;
 	}
 
 	public set tracking(value: boolean) {
@@ -511,7 +689,9 @@ export class LiveView<ViewType extends TextFileView>
 		this._tracking = value;
 		// Only call attach for non-HSM mode (fallback for views without HSM)
 		if (this._tracking !== old && !this.document?.hsm) {
-			this.attach();
+			void this.attach().catch((error) => {
+				this.warn("tracking attach failed", error);
+			});
 		}
 	}
 
@@ -530,6 +710,7 @@ export class LiveView<ViewType extends TextFileView>
 	}
 
 	mergeBanner(): () => void {
+		if (this._banner) return () => {};
 		this._banner = new Banner(
 			this.view,
 			{ short: "Merge conflict", long: "Merge conflict -- click to resolve" },
@@ -537,54 +718,26 @@ export class LiveView<ViewType extends TextFileView>
 				// HSM-aware conflict resolution path
 				const hsm = this.document.hsm;
 				if (hsm) {
-					const conflictData = hsm.getConflictData({ fresh: true });
+					const conflict = hsm.getConflict({ fresh: true });
 					const localDoc = hsm.getLocalDoc();
 					if (
-						conflictData &&
+						conflict &&
 						localDoc &&
 						hsm.state.statePath.includes("conflict")
 					) {
 						this.log("[mergeBanner] Opening diff view for conflict resolution");
 
-						// Check if there are inline conflict regions (new flow)
-						const hasInlineConflicts =
-							conflictData.conflictRegions &&
-							conflictData.conflictRegions.length > 0;
-
-						if (hasInlineConflicts) {
-							// With inline conflicts, clicking banner opens diff view as alternative
-							this.log(
-								"[mergeBanner] Inline conflicts present, opening diff view as alternative",
-							);
-						}
-
-						// Use the conflict payload sides directly so labels and hunk actions
-						// stay aligned with what the HSM declared as ours/theirs.
-						const oursContent = conflictData.ours;
-						const theirsContent = conflictData.theirs;
-						const currentLocalContent = localDoc.getText("contents").toString();
-						if (currentLocalContent !== oursContent) {
-							this.log(
-								`[mergeBanner] conflict side drift detected: localDoc=${currentLocalContent.length}, conflict.ours=${oursContent.length}`,
-							);
-						}
-
+						// Ours is what this device has and theirs is what came in, in
+						// every situation, so ours goes first. The names come from what
+						// each side is, never from the engine or from label text.
+						const names = conflictSideNames(conflict);
+						const topContent = conflict.ours.text;
+						const bottomContent = conflict.theirs.text;
+						const topLabel = names.ours;
+						const bottomLabel = names.theirs;
 						this.log(
-							`[mergeBanner] ours: ${oursContent.length} chars, theirs: ${theirsContent.length} chars`,
+							`[mergeBanner] ${conflict.situation}: ours ${conflict.ours.source} ${topContent.length} chars, theirs ${conflict.theirs.source} ${bottomContent.length} chars`,
 						);
-
-						const oursLabel = conflictData.oursLabel ?? "Editor";
-						const theirsLabel = conflictData.theirsLabel ?? "Disk";
-						const showRemoteOnTop =
-							oursLabel.toLowerCase().includes("local")
-							&& (
-								theirsLabel.toLowerCase().includes("remote")
-								|| theirsLabel.toLowerCase().includes("peer")
-							);
-						const topContent = showRemoteOnTop ? theirsContent : oursContent;
-						const bottomContent = showRemoteOnTop ? oursContent : theirsContent;
-						const topLabel = showRemoteOnTop ? theirsLabel : oursLabel;
-						const bottomLabel = showRemoteOnTop ? oursLabel : theirsLabel;
 
 						// Create DiskBuffer wrappers (differ expects TFile-like objects).
 						// file1 is always shown on top/left in the differ.
@@ -617,7 +770,9 @@ export class LiveView<ViewType extends TextFileView>
 								// Get the resolved content and apply it to HSM's localDoc.
 								const resolvedContent = topFile.contents;
 
-								hsm.send({ type: "RESOLVE", contents: resolvedContent });
+								// The id says which conflict this answers: one that has
+								// since changed is refused instead of overwritten.
+								await hsm.resolveConflict(conflict.id, resolvedContent);
 
 								this._banner?.destroy();
 								this._banner = undefined;
@@ -632,48 +787,85 @@ export class LiveView<ViewType extends TextFileView>
 				}
 				return false;
 			},
+			{ priority: 5 },
 		);
 		return () => {};
 	}
 
+	preservedEditsBanner(): void {
+		if (this._forkNotice) return;
+		this._forkNotice = new Banner(
+			this.view,
+			{
+				short: "Review edits",
+				long: "is read-only. You still have edits from when you could write to this folder.",
+				context: { name: this.document.sharedFolder.name, icon: "folder-lock" },
+			},
+			async () => {
+				const hsm = this.document.hsm;
+				if (this._released || this._leavingMarkdownFile || !this.reading || !hsm?.hasFork()) return false;
+				const review = prepareStashReview(this.document);
+				if (review && this.view instanceof MarkdownView) await openStashReview(this.view, review);
+				// The state subscription hides the notice when the fork clears.
+				return false;
+			},
+			{ namespace: "relay-read-only", priority: 3, actionLabel: "Review edits" },
+		);
+	}
+
 	offlineBanner(): () => void {
-		if (this.shouldConnect) {
-			const banner = new Banner(
+		if (!this.shouldConnect) return () => {};
+		if (!this._offlineBanner) {
+			this._offlineBanner = new Banner(
 				this.view,
 				{ short: "Offline", long: "You're offline -- click to reconnect" },
 				async () => {
-					this._parent.networkStatus.checkStatus();
+					void this._parent.networkStatus.checkStatus();
 					this.connect();
-					return this._parent.networkStatus.online;
+					const online = this._parent.networkStatus.online;
+					if (online) this.clearOfflineBanner();
+					return online;
 				},
+				{ priority: 0 },
 			);
-			this._parent.networkStatus.onceOnline(() => {
+			this._offOfflineOnline = this._parent.networkStatus.onceOnline(() => {
+				this.clearOfflineBanner();
 				this.connect();
-				banner.destroy();
 			});
 		}
-		return () => {};
+		return () => this.clearOfflineBanner();
+	}
+
+	private clearOfflineBanner(): void {
+		this._offOfflineOnline?.();
+		this._offOfflineOnline = undefined;
+		this._offlineBanner?.destroy();
+		this._offlineBanner = undefined;
 	}
 
 	setConnectionDot(): void {
 		const viewActionsElement =
 			this.view.containerEl.querySelector(".view-actions");
 		if (viewActionsElement && viewActionsElement.firstChild) {
+			if (this.view instanceof MarkdownView && this.readOnly && !this._released && !this._leavingMarkdownFile) {
+				this.view.containerEl.addClass("relay-read-only");
+				this._readerModeAction ??= new ReaderModeAction(this.view.containerEl);
+				this._readerModeInstalled = this._readerModeAction.setActive(true);
+			}
 			if (!this._viewActions) {
 				this.clearViewActions();
 				if (this.offConnectionStatusSubscription) {
 					this.offConnectionStatusSubscription();
 				}
-				this._viewActions = new ViewActions({
+				this._viewActions = mountComponent(ViewActions, {
 					target: viewActionsElement,
-					anchor: viewActionsElement.firstChild as Element,
+					anchor: viewActionsElement.firstChild,
 					props: {
 						view: this,
 						state: this.document.state,
 						remote: this.document.sharedFolder.remote,
-						tracking: this.tracking,
-						localOnly: this.document.hsm?.isLocalOnly ?? false,
-						enableDraftMode: flags().enableDraftMode,
+						readerMode: this.readerMode,
+						draftMode: this.document.isDraft,
 						folderConnected: this.document.sharedFolder.connected,
 						pendingOutbound: this.document.hsm?.pendingOutbound ?? 0,
 						pendingInbound: this.document.hsm?.pendingInbound ?? 0,
@@ -682,13 +874,12 @@ export class LiveView<ViewType extends TextFileView>
 				this.offConnectionStatusSubscription = this.document.subscribe(
 					viewActionsElement,
 					(state: ConnectionState) => {
-						this._viewActions?.$set({
+						this._viewActions?.set({
 							view: this,
 							state: state,
 							remote: this.document.sharedFolder.remote,
-							tracking: this.tracking,
-							localOnly: this.document.hsm?.isLocalOnly ?? false,
-							enableDraftMode: flags().enableDraftMode,
+							readerMode: this.readerMode,
+							draftMode: this.document.isDraft,
 							folderConnected: this.document.sharedFolder.connected,
 							pendingOutbound: this.document.hsm?.pendingOutbound ?? 0,
 							pendingInbound: this.document.hsm?.pendingInbound ?? 0,
@@ -696,41 +887,29 @@ export class LiveView<ViewType extends TextFileView>
 					},
 				);
 			}
-			// Subscribe to HSM state changes to update tracking icon and conflict banner
+			// Update draft controls and access-mode banners when HSM state changes.
 			const hsm = this.document.hsm;
 			if (hsm && !this._hsmStateUnsubscribe) {
 				this._hsmStateUnsubscribe = hsm.stateChanges.subscribe((state) => {
 					if (!this.document.sharedFolder) return;
-					this._viewActions?.$set({
-						tracking: state.statePath === "active.tracking",
-						localOnly: this.document.hsm?.isLocalOnly ?? false,
-						enableDraftMode: flags().enableDraftMode,
+					this._viewActions?.set({
+						readerMode: this.readerMode,
+						draftMode: this.document.isDraft,
 						folderConnected: this.document.sharedFolder.connected,
 						pendingOutbound: this.document.hsm?.pendingOutbound ?? 0,
 						pendingInbound: this.document.hsm?.pendingInbound ?? 0,
 					});
-					const isConflict = state.statePath.includes("conflict");
-					if (isConflict && !this._banner) {
-						this.log(
-							"[LiveView] HSM entered conflict state, showing merge banner",
-						);
-						this.mergeBanner();
-					} else if (!isConflict && this._banner) {
-						this.log(
-							"[LiveView] HSM exited conflict state, hiding merge banner",
-						);
-						this._banner.destroy();
-						this._banner = undefined;
-					}
+					this.reconcileAccessModeBanners(state.statePath);
+					this.applyEditableState();
 				});
+				this.reconcileAccessModeBanners(hsm.statePath);
 			}
-			this._viewActions.$set({
+			this._viewActions.set({
 				view: this,
 				state: this.document.state,
 				remote: this.document.sharedFolder.remote,
-				tracking: this.tracking,
-				localOnly: this.document.hsm?.isLocalOnly ?? false,
-				enableDraftMode: flags().enableDraftMode,
+				readerMode: this.readerMode,
+				draftMode: this.document.isDraft,
 				folderConnected: this.document.sharedFolder.connected,
 				pendingOutbound: this.document.hsm?.pendingOutbound ?? 0,
 				pendingInbound: this.document.hsm?.pendingInbound ?? 0,
@@ -779,19 +958,205 @@ export class LiveView<ViewType extends TextFileView>
 	}
 
 	private initializeEditorIntegration(): void {
-		if (!(this.view instanceof MarkdownView)) {
+		if (this._released || this._leavingMarkdownFile || !(this.view instanceof MarkdownView)) {
 			return;
 		}
-		const cm = (this.view.editor as any)?.cm as EditorView | undefined;
-		if (!cm) {
-			return;
-		}
-		const plugin = cm.plugin(HSMEditorPlugin);
+		this.installMarkdownModeRestoration(this.view);
+		const cm = (this.view.editor as { cm?: EditorView } | undefined)?.cm;
+		const plugin = cm?.plugin(HSMEditorPlugin);
 		plugin?.initializeIfReady();
+		this.applyEditableState(true);
+	}
+
+	private installMarkdownModeRestoration(view: MarkdownView): void {
+		if (this._offMarkdownState || typeof view.setState !== "function") return;
+		const owner = () => this;
+		this._offMarkdownState = getPatcher().patch(view, {
+			setState(old: MarkdownView["setState"]) {
+				return function (this: MarkdownView, state: unknown, result: Parameters<MarkdownView["setState"]>[1]) {
+					const live = owner();
+					const previousMode = live._previousMarkdownMode;
+					const navigation = state && typeof state === "object" && "file" in state &&
+						typeof state.file === "string" ? { ...state, file: state.file } : undefined;
+					// A destroyed document has no folder while the manager has yet
+					// to release its view. The file the view still shows stands in
+					// for the note's path then: a request for another file is a
+					// leave and hands the mode back, and the view is never
+					// re-attached, so nothing returns to it.
+					const ownPath = navigation === undefined ? undefined :
+						live.document.sharedFolder?.getPath(live.document.path) ?? this.file?.path;
+					if (previousMode !== undefined && navigation !== undefined && ownPath !== undefined &&
+						navigation.file !== ownPath) {
+						// Restore before the next file is shown. Waiting for the
+						// manager's asynchronous release would overwrite a mode
+						// the user selected on that next file in the meantime.
+						live._previousMarkdownMode = undefined;
+						live._leavingMarkdownFile = true;
+						return finishMarkdownModeChanges(this).then(() => {
+							// The manager can still be waiting on folder readiness.
+							// Release this file's editor restriction before native
+							// navigation reuses the editor for the next file.
+							live.clearReadOnlyPresentation();
+							return old.call(this, { ...navigation, mode: previousMode }, result);
+						});
+					}
+					if (live._leavingMarkdownFile && navigation !== undefined && ownPath !== undefined &&
+						navigation.file === ownPath && this.file?.path !== ownPath) {
+						// The editor left for another file and native navigation
+						// brings it back before the manager released this view,
+						// which it will re-attach rather than replace. The leaving
+						// state ends only once the navigation has landed on this
+						// note: a request that is dropped or superseded in flight
+						// leaves the view as it was. A new reading session then
+						// starts the way a fresh view's does: the note reopens in
+						// the mode the navigation asks for, that mode is captured,
+						// reading view is requested again, and a preserved-edits
+						// notice returns with the label it replaces.
+						return old.call(this, state, result).then(() => {
+							if (live._released || this.file?.path !== ownPath) return;
+							live._leavingMarkdownFile = false;
+							live._lastEditableReading = null;
+							live.applyEditableState(true);
+							const statePath = live.document.hsm?.statePath;
+							if (statePath) live.reconcileAccessModeBanners(statePath);
+						});
+					}
+					if (!live._leavingMarkdownFile && live.readOnly && state && typeof state === "object" &&
+						(!("file" in state) || (ownPath !== undefined && navigation?.file === ownPath)) &&
+						"mode" in state && state.mode === "source") {
+						return old.call(this, { ...state, mode: "preview" }, result);
+					}
+					return old.call(this, state, result);
+				};
+			},
+		});
+	}
+
+	private get readOnly(): boolean {
+		return this.document.canWriteContent === false || this.reading;
+	}
+
+	private get readerMode(): boolean {
+		return this.view instanceof MarkdownView && !this._released && !this._leavingMarkdownFile &&
+			this.readOnly && this._readerModeInstalled === true;
+	}
+
+	private setMarkdownMode(view: MarkdownView, mode: "preview" | "source"): void {
+		void setMarkdownViewMode(view, mode).then(() => {
+			if (!this._released) this.applyEditableState(true);
+		}).catch((error) => {
+			this.warn("Unable to change note view mode", error);
+		});
+	}
+
+	private restoreMarkdownMode(): void {
+		const mode = this._previousMarkdownMode;
+		this._previousMarkdownMode = undefined;
+		if (mode !== undefined && this.view instanceof MarkdownView) {
+			this.debug("Restoring note view mode", { path: this.document.path, mode });
+			this.setMarkdownMode(this.view, mode);
+		}
+	}
+
+	private reconcileReadOnlyBanner(view: MarkdownView, readOnly: boolean): void {
+		if (!readOnly) {
+			this._forkNotice?.destroy();
+			this._forkNotice = undefined;
+			this._readOnlyBanner?.destroy();
+			this._readOnlyBanner = undefined;
+		} else if (!this._readOnlyBanner) {
+			this._readOnlyBanner = new Banner(view, "Read only", undefined, { namespace: "relay-read-only", priority: -1 });
+		}
+	}
+
+	private clearReadOnlyPresentation(): void {
+		this._readerInteractionGuard?.destroy();
+		this._readerInteractionGuard = undefined;
+		this._readerModeInstalled = false;
+		this._readerModeAction?.destroy();
+		this._readerModeAction = undefined;
+		if (this.view instanceof MarkdownView) {
+			const cm = (this.view.editor as { cm?: EditorView } | undefined)?.cm;
+			if (cm) configureAccessMode(cm, false);
+			this.view.containerEl.removeClass("relay-read-only");
+		}
+		this._forkNotice?.destroy();
+		this._forkNotice = undefined;
+		this._readOnlyBanner?.destroy();
+		this._readOnlyBanner = undefined;
+	}
+
+	/**
+	 * Move a reading session to Obsidian's reading view. A source view stays
+	 * non-editable through the compartment. Runs in a microtask because a
+	 * state change can arrive inside a CM6 update, where dispatch is illegal.
+	 */
+	public applyEditableState(forceEditorConfiguration = false): void {
+		if (this._released || this._leavingMarkdownFile || !(this.view instanceof MarkdownView)) {
+			return;
+		}
+		const view = this.view;
+		const readOnly = this.readOnly;
+		const modeChanged = this._lastEditableReading !== readOnly;
+		if (!modeChanged && !forceEditorConfiguration) return;
+		const previousReading = this._lastEditableReading;
+		this._lastEditableReading = readOnly;
+		// Replace the native button and Relay action in one update, before paint.
+		if (readOnly) {
+			view.containerEl.addClass("relay-read-only");
+			this._readerInteractionGuard ??= new ReaderInteractionGuard(view.containerEl);
+			this._readerInteractionGuard.activate();
+			this._readerModeAction ??= new ReaderModeAction(view.containerEl);
+			const wasInstalled = this._readerModeInstalled;
+			this._readerModeInstalled = this._readerModeAction.setActive(true);
+			if (modeChanged || wasInstalled !== this._readerModeInstalled) {
+				this._viewActions?.setSync({ readerMode: this._readerModeInstalled });
+			}
+		} else {
+			if (modeChanged || this._readerModeInstalled) this._viewActions?.setSync({ readerMode: false });
+			this._readerInteractionGuard?.destroy();
+			this._readerInteractionGuard = undefined;
+			this._readerModeInstalled = false;
+			this._readerModeAction?.destroy();
+			this._readerModeAction = undefined;
+			view.containerEl.removeClass("relay-read-only");
+		}
+		queueMicrotask(() => {
+			if (this._released || this._leavingMarkdownFile) return;
+			const currentReadOnly = this.readOnly;
+			if (this._lastEditableReading !== readOnly || currentReadOnly !== readOnly) {
+				return;
+			}
+			this.reconcileReadOnlyBanner(view, readOnly);
+
+			// Reading temporarily overrides this pane's existing view preference.
+			if (modeChanged && readOnly && !sessionOf(view)) {
+				// A view can report preview while Obsidian is still restoring
+				// its saved source state. Request reading view on every new
+				// read-only session, including that opening transition.
+				this._previousMarkdownMode ??= requestedMarkdownMode(view);
+				this.debug("Entering Reader view", { path: this.document.path, previousMode: this._previousMarkdownMode });
+				this.setMarkdownMode(view, "preview");
+			} else if (
+				modeChanged &&
+				previousReading === true &&
+				!readOnly
+			) {
+				this.restoreMarkdownMode();
+			}
+
+			const cm = (view.editor as { cm?: EditorView } | undefined)?.cm;
+			if (!cm) return;
+			configureAccessMode(cm, readOnly);
+		});
 	}
 
 	attach(): Promise<this> {
 		this._released = false;
+		this._offAccessStatus ??= this.document.subscribe(this, () => this.applyEditableState(true));
+		this._offPermissions ??= this.document.sharedFolder.subscribeToPermissionChanges(
+			() => this.applyEditableState(true),
+		);
 
 		// can be called multiple times, whereas release is only ever called once
 		// Acquire a lock synchronously. Subsequent attach calls for the same view
@@ -799,7 +1164,7 @@ export class LiveView<ViewType extends TextFileView>
 		if (!this._hasLock) {
 			this._parent.acquireDocumentLock(
 				this.document,
-				this.view as unknown as EditorViewRef,
+				this.view,
 				this.view.leaf ?? this._fallbackViewer,
 			);
 			this._hasLock = true;
@@ -833,28 +1198,29 @@ export class LiveView<ViewType extends TextFileView>
 
 		this.setConnectionDot();
 
-		// Initialize awareness plugin if not already created.
-		if (isLiveMd(this) && !this._awarenessPlugin) {
-			this._awarenessPlugin = new AwarenessViewPlugin(
-				{
-					view: this.view,
-					doc: this.document,
-					resolveAnchor: (containerEl) => {
-						const inlineTitle = containerEl.querySelector(
-							".inline-title",
-						) as HTMLElement | null;
-						return inlineTitle
-							? { anchor: inlineTitle, position: "afterend" }
-							: null;
+		if (isLiveMd(this)) {
+			if (!this._awarenessPlugin) {
+				this._awarenessPlugin = new AwarenessViewPlugin(
+					{
+						view: this.view,
+						doc: this.document,
+						resolveAnchor: (containerEl) =>
+							resolveMarkdownAwarenessAnchor(
+								containerEl,
+								this.view.getMode(),
+							),
+						variantClass: "user-awareness-container--markdown",
+						getEditor: () => this.view.editor,
 					},
-					getEditor: () => this.view.editor,
-				},
-				this._parent.sharedFolders.manager.users,
-			);
+					this._parent.sharedFolders.manager.users,
+				);
+			} else {
+				this._awarenessPlugin.refresh();
+			}
 		}
 
-		return new Promise((resolve) => {
-			return trackPromise(
+		return new Promise((resolve, reject) => {
+			void trackPromise(
 				`liveView:whenReady:${this.document.guid}`,
 				this.document.whenReady(),
 			)
@@ -872,14 +1238,20 @@ export class LiveView<ViewType extends TextFileView>
 					}
 					resolve(this);
 				})
-				.catch(() => {
+				.catch((error) => {
+					if (isDocumentDestroyedError(error)) {
+						this.release();
+						reject(error);
+						return;
+					}
 					this.offlineBanner();
+					resolve(this);
 				});
 		});
 	}
 
 	connect() {
-		this.document.connect();
+		void this.document.connect();
 	}
 
 	release() {
@@ -888,16 +1260,29 @@ export class LiveView<ViewType extends TextFileView>
 			return;
 		}
 		this._released = true;
+		if (this.view instanceof MarkdownView) restoreBeforeUnload(this.view);
+		this.restoreMarkdownMode();
+		this._offMarkdownState?.();
+		this._offMarkdownState = undefined;
+		this.clearReadOnlyPresentation();
 
-		// Remove the live editor class
+		// Remove the live editor classes
 		if (this.view instanceof MarkdownView) {
 			this.view.containerEl.removeClass("relay-live-editor");
 		}
+		this._lastEditableReading = null;
 
-		this._viewActions?.$destroy();
+		this._viewActions?.destroy();
 		this._viewActions = undefined;
+		this.clearOfflineBanner();
 		this._banner?.destroy();
 		this._banner = undefined;
+		this._forkNotice?.destroy();
+		this._forkNotice = undefined;
+		this._offAccessStatus?.();
+		this._offAccessStatus = undefined;
+		this._offPermissions?.();
+		this._offPermissions = undefined;
 		if (this.offConnectionStatusSubscription) {
 			this.offConnectionStatusSubscription();
 			this.offConnectionStatusSubscription = undefined;
@@ -934,11 +1319,10 @@ export class LiveView<ViewType extends TextFileView>
 	destroy() {
 		this.release();
 		this.clearViewActions();
-		(this.view.leaf as any).rebuildView?.();
-		this._parent = null as any;
-		this.view = null as any;
-		this.document = null as any;
-		this._plugin = null as any;
+		this._parent = null as unknown as typeof this._parent;
+		this.view = null as unknown as typeof this.view;
+		this.document = null as unknown as typeof this.document;
+		this._plugin = null as unknown as typeof this._plugin;
 	}
 }
 
@@ -959,6 +1343,8 @@ export class LiveViewManager {
 	networkStatus: NetworkStatus;
 	refreshQueue: (() => Promise<boolean>)[];
 	private documentViewers: Map<string, Set<DocumentViewer>>;
+	private canvasViewers: Map<string, Set<DocumentViewer>>;
+	private textViewRegistry: TextViewRegistry;
 	log: (message: string, ...args: unknown[]) => void;
 	warn: (message: string, ...args: unknown[]) => void;
 
@@ -967,7 +1353,9 @@ export class LiveViewManager {
 		sharedFolders: SharedFolders,
 		loginManager: LoginManager,
 		networkStatus: NetworkStatus,
+		textViewRegistry: TextViewRegistry,
 	) {
+		this.textViewRegistry = textViewRegistry;
 		this.workspace = app.workspace;
 		this.sharedFolders = sharedFolders;
 		this.views = [];
@@ -977,6 +1365,7 @@ export class LiveViewManager {
 		this.networkStatus = networkStatus;
 		this.refreshQueue = [];
 		this.documentViewers = new Map();
+		this.canvasViewers = new Map();
 
 		this.log = curryLog("[LiveViews]", "log");
 		this.warn = curryLog("[LiveViews]", "warn");
@@ -994,19 +1383,18 @@ export class LiveViewManager {
 
 		this.offListeners.push(
 			this.loginManager.on(() => {
-				this.refresh("[LoginManager]");
+				void this.refresh("[LoginManager]");
 			}),
 		);
-
 		const folderSub = (folder: SharedFolder) => {
 			if (!folder.ready) {
-				(async () => {
+				void (async () => {
 					trackPromise(
 						`liveViews:folderReady:${folder.guid}`,
 						folder.whenReady(),
 					)
 						.then(() => {
-							this.refresh("[Shared Folder Ready]");
+							void this.refresh("[Shared Folder Ready]");
 						})
 						.catch((_) => {
 							this.views.forEach((view) => {
@@ -1016,16 +1404,34 @@ export class LiveViewManager {
 							});
 						});
 				})();
+
+				// whenReady() resolves for established folders even while
+				// they are still waiting on a provider handshake, so the
+				// refresh above can run before the folder is ready. Watch
+				// connection-state notifications and refresh once ready
+				// actually flips, then stop watching.
+				const watcherKey = {};
+				const offReady = folder.subscribe(watcherKey, () => {
+					if (this.destroyed) {
+						offReady();
+						return;
+					}
+					if (folder.ready) {
+						offReady();
+						void this.refresh("[Shared Folder Ready]");
+					}
+				});
+				folder.onDestroy(offReady);
 			}
 
 			return folder.fset.on(() => {
-				this.refresh("[Docset]");
+				void this.refresh("[Docset]");
 			});
 		};
 
 		this.offListeners.push(
 			this.sharedFolders.subscribe(() => {
-				this.refresh("[Shared Folders]");
+				void this.refresh("[Shared Folders]");
 				this.folderListeners.forEach((off, folder) => {
 					if (!this.sharedFolders.has(folder)) {
 						off();
@@ -1051,22 +1457,24 @@ export class LiveViewManager {
 	}
 
 	openDiffView(state: Differ.ViewState) {
-		Differ.openDiffView(this.workspace, state);
+		void Differ.openDiffView(this.workspace, state);
 	}
 
 	goOffline() {
 		this.log("[System 3][Relay][Live Views] going offline");
-		this.views.forEach((view) => view.document?.disconnect());
-		this.refresh("[NetworkStatus]");
+		transitionViewsOffline(this.views);
+		void this.refresh("[NetworkStatus]");
 	}
 
 	goOnline() {
 		this.log("[System 3][Relay][Live Views] going online");
-		this.refresh("[NetworkStatus]");
+		void this.refresh("[NetworkStatus]");
 		this.sharedFolders.items().forEach((folder: SharedFolder) => {
-			folder.connect();
+			void folder.connect();
 		});
-		this.viewsAttachedWithConnectionPool(this.views);
+		void this.viewsAttachedWithConnectionPool(this.views).catch((error) => {
+			this.warn("[LiveViews] online attach failed", error);
+		});
 	}
 
 	docIsOpen(doc: Document): boolean {
@@ -1078,13 +1486,83 @@ export class LiveViewManager {
 		if (!sharedFolder) return false;
 		const fullPath = sharedFolder.getPath(document.path);
 		let open = false;
-		this.workspace.iterateAllLeaves((leaf) => {
+		iterateTextFileViews(this.workspace, this.textViewRegistry, (view) => {
 			if (open) return;
-			if ((leaf.view as any)?.file?.path === fullPath) {
+			if (view.file?.path === fullPath) {
 				open = true;
 			}
 		});
 		return open;
+	}
+
+	private isCanvasOpenInWorkspace(canvas: Canvas): boolean {
+		const sharedFolder = canvas.sharedFolder;
+		if (!sharedFolder) return false;
+		const fullPath = sharedFolder.getPath(canvas.path);
+		let open = false;
+		iterateCanvasViews(this.workspace, (view) => {
+			if (open) return;
+			if (view.file?.path === fullPath) {
+				open = true;
+			}
+		});
+		return open;
+	}
+
+	/**
+	 * Ref-counted canvas lock: the same canvas open in several panes holds
+	 * one machine lock, acquired on the first viewer and released only
+	 * when the last viewer lets go and no workspace leaf still shows the
+	 * file — the same contract documents get from acquireDocumentLock.
+	 */
+	acquireCanvasLock(canvas: Canvas, viewer: DocumentViewer): void {
+		let viewers = this.canvasViewers.get(canvas.guid);
+		if (!viewers) {
+			viewers = new Set();
+			this.canvasViewers.set(canvas.guid, viewers);
+		}
+
+		if (viewers.has(viewer)) {
+			canvas.userLock = true;
+			return;
+		}
+
+		const wasEmpty = viewers.size === 0;
+		viewers.add(viewer);
+		canvas.userLock = true;
+
+		if (wasEmpty) {
+			canvas.acquireLock();
+		}
+	}
+
+	/** Returns true while other viewers (or open leaves) still hold the lock. */
+	releaseCanvasLock(canvas: Canvas, viewer: DocumentViewer): boolean {
+		const viewers = this.canvasViewers.get(canvas.guid);
+		if (!viewers) {
+			if (this.isCanvasOpenInWorkspace(canvas)) {
+				canvas.userLock = true;
+				return true;
+			}
+			canvas.userLock = false;
+			canvas.releaseLock();
+			return false;
+		}
+
+		viewers.delete(viewer);
+		if (viewers.size > 0) {
+			canvas.userLock = true;
+			return true;
+		}
+
+		this.canvasViewers.delete(canvas.guid);
+		if (this.isCanvasOpenInWorkspace(canvas)) {
+			canvas.userLock = true;
+			return true;
+		}
+		canvas.userLock = false;
+		canvas.releaseLock();
+		return false;
 	}
 
 	acquireDocumentLock(
@@ -1123,7 +1601,7 @@ export class LiveViewManager {
 				return true;
 			}
 			document.userLock = false;
-			document.releaseLock();
+			void document.releaseLock();
 			return false;
 		}
 
@@ -1139,7 +1617,7 @@ export class LiveViewManager {
 			return true;
 		}
 		document.userLock = false;
-		document.releaseLock();
+		void document.releaseLock();
 		return false;
 	}
 
@@ -1181,8 +1659,8 @@ export class LiveViewManager {
 
 			for (const [, node] of canvas.nodes) {
 				const nodeData = node.getData?.();
-				// @ts-ignore — child is not typed on CanvasNode, only on CanvasNodeData
-				const child = (node as any).child ?? nodeData?.child;
+				const child =
+					(node as { child?: { file?: TFile } }).child ?? nodeData?.child;
 				if (!child?.file) continue;
 
 				const filePath: string = child.file.path;
@@ -1191,7 +1669,14 @@ export class LiveViewManager {
 				const folder = this.sharedFolders.lookup(filePath);
 				if (!folder?.mergeManager || !folder.ready) continue;
 
-				const embeddedDoc = folder.proxy.getDoc(filePath);
+				let embeddedDoc: Document | null;
+				try {
+					const ifile = folder.getFile(child.file);
+					embeddedDoc = isDocument(ifile) ? ifile : null;
+				} catch {
+					// No shared handle (membership refused or undecided).
+					continue;
+				}
 				if (!embeddedDoc) continue;
 
 				if (!folderToGuids.has(folder)) {
@@ -1228,7 +1713,7 @@ export class LiveViewManager {
 
 	private findFolders(): SharedFolder[] {
 		const folders: Set<SharedFolder> = new Set<SharedFolder>();
-		iterateTextFileViews(this.workspace, (textFileView) => {
+		iterateTextFileViews(this.workspace, this.textViewRegistry, (textFileView) => {
 			// Check if the view is displaying a file
 			const viewFilePath = textFileView.file?.path;
 			if (!viewFilePath) {
@@ -1258,7 +1743,7 @@ export class LiveViewManager {
 
 	private async foldersReady(): Promise<SharedFolder[]> {
 		const folders: Set<SharedFolder> = new Set<SharedFolder>();
-		iterateTextFileViews(this.workspace, (textFileViews) => {
+		iterateTextFileViews(this.workspace, this.textViewRegistry, (textFileViews) => {
 			// Check if the view is displaying a file
 			const viewFilePath = textFileViews.file?.path;
 			if (!viewFilePath) {
@@ -1283,19 +1768,27 @@ export class LiveViewManager {
 		if (folders.size === 0) {
 			return [];
 		}
-		const readyFolders = [...folders].map((folder) =>
-			trackPromise(`liveViews:findFolders:${folder.guid}`, folder.whenReady()),
+		const readyFolders = [...folders].map(async (folder) =>
+			trackPromise(
+				`liveViews:findFolders:${folder.guid}`,
+				folder.whenReady(),
+			).catch((error) => {
+				this.warn("[LiveViews] folder not ready", error);
+				return null;
+			}),
 		);
-		return Promise.all(readyFolders);
+		const results = await Promise.all(readyFolders);
+		return results.filter((folder): folder is SharedFolder => !!folder);
 	}
 
 	private async getViews(): Promise<S3View[]> {
 		const views: S3View[] = [];
-		iterateTextFileViews(this.workspace, async (textFileView) => {
-			const viewFilePath = textFileView.file?.path;
-			if (!viewFilePath) {
+		iterateTextFileViews(this.workspace, this.textViewRegistry, (textFileView) => {
+			const viewFile = textFileView.file;
+			if (!viewFile) {
 				return;
 			}
+			const viewFilePath = viewFile.path;
 			const folder = this.sharedFolders.lookup(viewFilePath);
 			if (folder) {
 				if (!this.loginManager.loggedIn) {
@@ -1304,13 +1797,33 @@ export class LiveViewManager {
 					});
 					views.push(view);
 				} else if (folder.ready) {
-					const doc = folder.proxy.getDoc(viewFilePath);
-					const view = new LiveView<typeof textFileView>(
-						this,
-						textFileView,
-						doc,
-					);
-					views.push(view);
+					const notSynced = notSyncedPillState(folder, viewFile);
+					if (notSynced) {
+						views.push(new NotSyncedView(textFileView, notSynced, folder));
+						return;
+					}
+					try {
+						const doc = folder.getFile(viewFile);
+						if (isDocument(doc)) {
+							const view = new LiveView<typeof textFileView>(
+								this,
+								textFileView,
+								doc,
+							);
+							views.push(view);
+						} else {
+							this.log(
+								`No shared document for ${viewFilePath}; skipping view.`,
+							);
+						}
+					} catch (e) {
+						// No shared handle (membership refused or undecided):
+						// the file opens as a plain local editor.
+						this.log(
+							`No shared document for ${viewFilePath}; skipping view.`,
+							e,
+						);
+					}
 				} else {
 					this.log(`Folder not ready, skipping views. folder=${folder.path}`);
 				}
@@ -1330,6 +1843,11 @@ export class LiveViewManager {
 					});
 					views.push(view);
 				} else if (folder.ready) {
+					const notSynced = notSyncedPillState(folder, canvasView.file);
+					if (notSynced) {
+						views.push(new NotSyncedView(canvasView, notSynced, folder));
+						return;
+					}
 					const canvas = folder.getFile(canvasView.file);
 					if (isCanvas(canvas)) {
 						const view = new RelayCanvasView(this, canvasView, canvas);
@@ -1348,29 +1866,78 @@ export class LiveViewManager {
 
 	findView(cmEditor: EditorView): LiveView<MarkdownView> | undefined {
 		return this.views.filter(isLiveMd).find((view) => {
-			// eslint-disable-next-line @typescript-eslint/no-explicit-any
-			const editor = view.view.editor as any;
-			const cm = editor.cm as EditorView;
+			const editor = view.view.editor as typeof view.view.editor & {
+				cm: EditorView;
+			};
+			const cm = editor.cm;
 			return cm === cmEditor;
 		});
 	}
 
+	/**
+	 * The canvas node embed an editor belongs to, when it is one.
+	 *
+	 * A text card's editor carries its canvas node in its own CM6 state, which
+	 * is what findCanvas reads. A file embed's editor does not carry that
+	 * field at all, so it cannot name itself; the node that renders it is the
+	 * only thing that can, and it is identified by owning this exact editor.
+	 */
+	findCanvasEmbed(
+		cmEditor: EditorView,
+	): { view: RelayCanvasView; file: TFile } | undefined {
+		for (const view of this.views.filter(isRelayCanvasView)) {
+			const canvas = view.view.canvas;
+			if (!canvas?.nodes) continue;
+			for (const [, node] of canvas.nodes) {
+				const child = (
+					node as unknown as {
+						child?: { file?: TFile; editor?: { cm?: EditorView } };
+					}
+				).child;
+				if (child?.editor?.cm === cmEditor && child.file) {
+					return { view, file: child.file };
+				}
+			}
+		}
+		return undefined;
+	}
+
 	findCanvas(cmEditor: EditorView): RelayCanvasView | undefined {
-		const state = (cmEditor.state as any).values.find((state: any) => {
+		const state = (
+			cmEditor.state as unknown as {
+				values: { node?: { canvas: ObsidianCanvas } }[];
+			}
+		).values.find((state: { node?: { canvas: ObsidianCanvas } }) => {
 			if (state && state.node) return state.node;
 		});
 		if (!state) return;
 		return this.views.filter(isRelayCanvasView).find((view) => {
-			return view.view.canvas === state.node.canvas;
+			return (
+				view.view.canvas ===
+				(state.node as { canvas: ObsidianCanvas }).canvas
+			);
 		});
 	}
 
 	private async viewsReady(views: S3View[]): Promise<LiveView<TextFileView>[]> {
-		return await Promise.all(
-			views
-				.filter(isLive)
-				.map(async (view) => view.document.whenReady().then((_) => view)),
+		const results = await Promise.all(
+			views.filter(isLive).map(async (view) => {
+				try {
+					await view.document.whenReady();
+					return view;
+				} catch (error) {
+					if (isDocumentDestroyedError(error)) {
+						this.releaseViews([view]);
+						void this.refresh("[Document Destroyed]");
+						return null;
+					}
+					this.warn("[LiveViews] document not ready", error);
+					view.offlineBanner?.();
+					return view;
+				}
+			}),
 		);
+		return results.filter((view): view is LiveView<TextFileView> => !!view);
 	}
 
 	private async viewsAttachedWithConnectionPool(
@@ -1382,9 +1949,10 @@ export class LiveViewManager {
 
 		let attemptedConnections = 0;
 
-		const viewHistory = views.sort(
+		const viewHistory = [...views].sort(
 			(a, b) =>
-				(b.view.leaf as any).activeTime - (a.view.leaf as any).activeTime,
+				(b.view.leaf as unknown as { activeTime: number }).activeTime -
+				(a.view.leaf as unknown as { activeTime: number }).activeTime,
 		);
 		const connectedDocuments = new Set<Document>();
 		for (const view of viewHistory) {
@@ -1414,11 +1982,23 @@ export class LiveViewManager {
 	}
 
 	private async viewsAttached(views: S3View[]): Promise<S3View[]> {
-		return await Promise.all(
+		const results = await Promise.all(
 			views.map(async (view) => {
-				return view.attach();
+				try {
+					return await view.attach();
+				} catch (error) {
+					if (isDocumentDestroyedError(error)) {
+						this.releaseViews([view]);
+						void this.refresh("[Document Destroyed]");
+						return null;
+					}
+					this.warn("[LiveViews] view attach failed", error);
+					view.offlineBanner?.();
+					return view;
+				}
 			}),
 		);
+		return results.filter((view): view is S3View => !!view);
 	}
 
 	private getExpectedViewPath(document: S3View["document"]): string | null {
@@ -1436,6 +2016,10 @@ export class LiveViewManager {
 		const stale: S3View[] = [];
 		const matching: S3View[] = [];
 		this.views.forEach((oldView) => {
+			if (oldView.document?.destroyed) {
+				stale.push(oldView);
+				return;
+			}
 			const viewPath = oldView.view?.file?.path;
 			const expectedViewPath = this.getExpectedViewPath(oldView.document);
 			if (
@@ -1454,7 +2038,10 @@ export class LiveViewManager {
 				return;
 			}
 			const found = views.find((newView) => {
+				if (oldView instanceof NotSyncedView && newView instanceof NotSyncedView &&
+					oldView.status.reason !== newView.status.reason) return false;
 				if (
+					oldView.constructor === newView.constructor &&
 					oldView.document == newView.document &&
 					oldView.view == newView.view
 				) {
@@ -1518,7 +2105,7 @@ export class LiveViewManager {
 
 		if (this.loginManager.loggedIn && this.networkStatus.online) {
 			activeDocumentFolders.forEach((folder) => {
-				folder.connect();
+				void folder.connect();
 			});
 		} else {
 			this.sharedFolders.forEach((folder) => {
@@ -1535,13 +2122,18 @@ export class LiveViewManager {
 				this.views,
 			);
 			logViews("Attached Views", attachedViews);
+			this.views = attachedViews;
 		} else {
+			const nonLiveViews = matching.filter((view) => !isLive(view));
 			const readyViews = await this.viewsReady(matching);
 			logViews("Ready Views", readyViews);
 			const attachedViews =
-				await this.viewsAttachedWithConnectionPool(readyViews);
+				await this.viewsAttachedWithConnectionPool([
+					...nonLiveViews,
+					...readyViews,
+				]);
 			logViews("Attached Views", attachedViews);
-			this.views = matching;
+			this.views = attachedViews;
 		}
 		log("loading plugins");
 		this.load();
@@ -1573,7 +2165,12 @@ export class LiveViewManager {
 			this._activePromise = job().finally(() => {
 				this._activePromise = null;
 			});
-			await this._activePromise;
+			try {
+				await this._activePromise;
+			} catch (error) {
+				this.warn("[LiveViews] refresh failed", error);
+				return false;
+			}
 		}
 		return true;
 	}
@@ -1587,38 +2184,60 @@ export class LiveViewManager {
 		if (this.extensions.length > 0) return; // already registered
 		this.extensions.push([
 			HSMEditorPlugin,
-			LiveNode,
 			yRemoteSelectionsTheme,
 			yRemoteSelections,
 			attributionFilterField,
 			userAttributionTheme,
 			userAttributionPlugin,
 			InvalidLinkPlugin,
+			accessModeCompartment.of([]),
 		]);
 		this.workspace.updateOptions();
+	}
+
+	private refreshOpenEditorLeavesForUnload(): void {
+		const refreshed = new Set<WorkspaceLeaf>();
+		iterateTextFileViews(this.workspace, this.textViewRegistry, (view) => {
+			const leaf = view.leaf;
+			if (!leaf || refreshed.has(leaf)) return;
+			if (!(view as { editor?: { cm?: EditorView } }).editor?.cm) return;
+			refreshed.add(leaf);
+			refreshLeafViewForUnload(leaf, {
+				file: view.file,
+				filePath: view.file?.path,
+				label: `liveViews:refreshOpenLeaf:${view.file?.path ?? refreshed.size}`,
+				mode:
+					view instanceof MarkdownView
+						? requestedMarkdownMode(view)
+						: undefined,
+			});
+		});
 	}
 
 	public destroy() {
 		this.destroyed = true;
 		this.releaseViews(this.views);
+		// Remove Relay's CM6 extensions before rebuilding open views so the
+		// replacement editors are created from clean workspace options.
+		this.wipe();
+		this.refreshOpenEditorLeavesForUnload();
 		this.offListeners.forEach((off) => off());
 		this.offListeners.length = 0;
 		this.metadataListeners.clear();
-		this.metadataListeners = null as any;
+		this.metadataListeners = null as unknown as typeof this.metadataListeners;
 		this.folderListeners.forEach((off) => off());
 		this.folderListeners.clear();
-		this.folderListeners = null as any;
+		this.folderListeners = null as unknown as typeof this.folderListeners;
 		this.documentViewers.clear();
-		this.documentViewers = null as any;
+		this.documentViewers = null as unknown as typeof this.documentViewers;
 		this.views.forEach((view) => view.destroy());
 		this.views = [];
-		this.wipe();
-		this.sharedFolders = null as any;
-		this.refreshQueue = null as any;
-		this.networkStatus = null as any;
-		this._activePromise = null as any;
-		this.loginManager = null as any;
-		this.app = null as any;
-		this.workspace = null as any;
+		this.sharedFolders = null as unknown as typeof this.sharedFolders;
+		this.refreshQueue = null as unknown as typeof this.refreshQueue;
+		this.networkStatus = null as unknown as typeof this.networkStatus;
+		this._activePromise = null;
+		this.loginManager = null as unknown as typeof this.loginManager;
+		this.app = null as unknown as typeof this.app;
+		this.workspace = null as unknown as typeof this.workspace;
 	}
 }

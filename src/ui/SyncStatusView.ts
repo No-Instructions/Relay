@@ -8,10 +8,14 @@ import {
 } from "obsidian";
 import SyncStatusModalContent from "../components/SyncStatusModalContent.svelte";
 import Pill from "../components/Pill.svelte";
-import { flags } from "../flagManager";
+import { mountComponent, type MountedComponent } from "./svelteHost.svelte";
+import { FeatureFlagManager } from "../flagManager";
+import { flag } from "../flags";
 import type { FolderSyncVisibleState } from "../BackgroundSyncProgress";
+import type { RelayDebugAPI } from "../RelayDebugAPI";
 import type { SharedFolder, SharedFolders } from "../SharedFolder";
 import type { TimeProvider } from "../TimeProvider";
+import { NoteStateSection } from "./NoteStateSection";
 import { getSyncStatusActivityStore } from "./SyncStatusActivity";
 
 export const VIEW_TYPE_SYNC_STATUS = "system3-sync-status";
@@ -28,14 +32,17 @@ interface SyncStatusViewBindingOptions {
 export interface SyncStatusViewContext {
 	sharedFolders: SharedFolders;
 	timeProvider: TimeProvider;
+	/** Backs the note state inspector strip when its feature flag is on. */
+	debugAPI?: RelayDebugAPI;
 }
 
 export class SyncStatusView extends ItemView {
-	private component?: SyncStatusModalContent;
-	private headerPill?: Pill;
+	private component?: MountedComponent;
+	private headerPill?: MountedComponent;
 	private binding: SyncStatusViewBinding | null = null;
 	private headerUnsubscribers: (() => void)[] = [];
 	private followActiveFile = true;
+	private noteState?: NoteStateSection;
 
 	constructor(
 		leaf: WorkspaceLeaf,
@@ -81,8 +88,21 @@ export class SyncStatusView extends ItemView {
 		container.empty();
 		container.addClass("system3-sync-status-panel");
 
+		const flagManager = FeatureFlagManager.getInstance();
+		this.register(
+			flagManager.subscribe((manager) => {
+				this.setNoteStateInspectorEnabled(
+					manager.getFlag(flag.enableNoteStateInspector),
+				);
+			}),
+		);
+		this.setNoteStateInspectorEnabled(
+			flagManager.getFlag(flag.enableNoteStateInspector),
+		);
+
 		this.registerEvent(
 			this.app.workspace.on("file-open", (file) => {
+				this.noteState?.bindToFile(file?.path ?? null);
 				if (!this.followActiveFile) return;
 				this.rebindToFile(file ?? null);
 			}),
@@ -104,10 +124,12 @@ export class SyncStatusView extends ItemView {
 		// `getActiveFile()` returns the real focused file rather than null
 		// during the plugin-load race.
 		this.app.workspace.onLayoutReady(() => {
+			this.noteState?.bindToFile(this.app.workspace.getActiveFile()?.path ?? null);
 			if (!this.followActiveFile) return;
 			this.bindToActiveFile();
 		});
 
+		this.noteState?.bindToFile(this.app.workspace.getActiveFile()?.path ?? null);
 		if (this.followActiveFile) {
 			this.bindToActiveFile();
 		}
@@ -115,9 +137,40 @@ export class SyncStatusView extends ItemView {
 	}
 
 	async onClose(): Promise<void> {
-		this.component?.$destroy();
+		this.component?.destroy();
 		this.component = undefined;
+		this.destroyNoteState();
 		this.destroyFolderHeader();
+	}
+
+	private setNoteStateInspectorEnabled(enabled: boolean): void {
+		if (!enabled || !this.context.debugAPI) {
+			this.destroyNoteState();
+			return;
+		}
+		if (this.noteState) return;
+
+		this.noteState = new NoteStateSection({
+			app: this.app,
+			timeProvider: this.context.timeProvider,
+			debugAPI: this.context.debugAPI,
+		});
+		this.noteState.bindToFile(this.app.workspace.getActiveFile()?.path ?? null);
+		this.attachNoteState();
+	}
+
+	private attachNoteState(): void {
+		if (!this.noteState) return;
+		const container = this.containerEl.children[1] as HTMLElement;
+		const slot = container?.querySelector<HTMLElement>(
+			".system3-note-state-slot",
+		);
+		if (slot) this.noteState.attach(slot);
+	}
+
+	private destroyNoteState(): void {
+		this.noteState?.destroy();
+		this.noteState = undefined;
 	}
 
 	private rebindToFile(file: TFile | null): void {
@@ -176,13 +229,15 @@ export class SyncStatusView extends ItemView {
 		const container = this.containerEl.children[1] as HTMLElement;
 		if (!container) return;
 
-		this.component?.$destroy();
+		this.component?.destroy();
 		this.component = undefined;
 		this.destroyFolderHeader();
 		container.empty();
 
 		if (!this.binding) {
-			container.createEl("div", {
+			container.createDiv({ cls: "system3-note-state-slot" });
+			this.attachNoteState();
+			container.createDiv({
 				cls: "system3-sync-status-empty",
 				text: "No folder selected.",
 			});
@@ -194,18 +249,24 @@ export class SyncStatusView extends ItemView {
 			cls: "system3-sync-status-content",
 		});
 
-		this.component = new SyncStatusModalContent({
+		const boundFolder = this.binding.sharedFolder;
+		this.component = mountComponent(SyncStatusModalContent, {
 			target: contentEl,
 			props: {
-				sharedFolder: this.binding.sharedFolder,
+				sharedFolder: boundFolder,
 				app: this.app,
 				timeProvider: this.binding.timeProvider,
 				activityStore: getSyncStatusActivityStore(
-					this.binding.sharedFolder,
+					boundFolder,
 					this.binding.timeProvider,
 				),
 			},
 		});
+
+		// Re-parent the note-state strip into the component's slot, beneath
+		// the folder sync state and above the sections that follow it. The
+		// strip element survives re-renders; only its parent changes.
+		this.attachNoteState();
 	}
 
 	private renderFolderHeader(
@@ -240,14 +301,13 @@ export class SyncStatusView extends ItemView {
 			text: this.folderOptionLabel(folder),
 		});
 
-		this.headerPill = new Pill({
+		this.headerPill = mountComponent(Pill, {
 			target: headerEl,
 			props: {
 				status: folder.state.status,
 				relayId: folder.relayId,
 				remote: folder.remote,
 				localOnly: folder.localOnly,
-				enableDraftMode: flags().enableDraftMode,
 				progress: 0,
 				showProgress: false,
 				syncStatus: "pending",
@@ -256,19 +316,18 @@ export class SyncStatusView extends ItemView {
 
 		this.headerUnsubscribers.push(
 			folder.subscribe(headerEl, (state) => {
-				this.headerPill?.$set({
+				this.headerPill?.set({
 					status: state.status,
 					relayId: folder.relayId,
 					remote: folder.remote,
 					localOnly: folder.localOnly,
-					enableDraftMode: flags().enableDraftMode,
 				});
 			}),
 		);
 
 		this.headerUnsubscribers.push(
 			folder.backgroundSync.subscribeToFolderSyncSnapshot(folder, (snapshot) => {
-				this.headerPill?.$set({
+				this.headerPill?.set({
 					progress: snapshot.percent,
 					showProgress: snapshot.showProgress,
 					syncStatus: snapshot.progressStatus,
@@ -278,7 +337,7 @@ export class SyncStatusView extends ItemView {
 	}
 
 	private destroyFolderHeader(): void {
-		this.headerPill?.$destroy();
+		this.headerPill?.destroy();
 		this.headerPill = undefined;
 		this.headerUnsubscribers.forEach((unsubscribe) => unsubscribe());
 		this.headerUnsubscribers = [];
@@ -316,9 +375,10 @@ export class SyncStatusView extends ItemView {
 			const menuEl = menus[menus.length - 1];
 			if (!menuEl) return;
 			menuEl.addClass("system3-sync-status-folder-menu");
-			menuEl.setCssProps({
-				"--system3-sync-status-menu-left": `${rect.left}px`,
-				"--system3-sync-status-menu-width": `${rect.width}px`,
+			menuEl.setCssStyles({
+				left: `${rect.left}px`,
+				width: `${rect.width}px`,
+				minWidth: `${rect.width}px`,
 			});
 		});
 	}
@@ -349,6 +409,10 @@ export function detachSyncStatusViews(workspace: Workspace): void {
 		.forEach((leaf) => leaf.detach());
 }
 
+type RevealLeafWorkspace = {
+	revealLeaf?: (leaf: WorkspaceLeaf) => Promise<void>;
+};
+
 /**
  * Open the sync status view in the right sidebar. If a view is already open,
  * reveals it (and rebinds to `sharedFolder` when supplied). Without an
@@ -359,6 +423,7 @@ export async function openSyncStatusView(
 	sharedFolder?: SharedFolder,
 	timeProvider?: TimeProvider,
 ): Promise<SyncStatusView | null> {
+	const revealLeaf = (workspace as unknown as RevealLeafWorkspace).revealLeaf;
 	const existing = cleanupSyncStatusViews(workspace);
 	if (existing) {
 		const leaf = existing;
@@ -368,7 +433,11 @@ export async function openSyncStatusView(
 		} else {
 			view.bindToActiveFile();
 		}
-		await workspace.revealLeaf(leaf);
+		if (typeof revealLeaf === "function") {
+			await revealLeaf.call(workspace, leaf);
+		} else {
+			workspace.setActiveLeaf(leaf, { focus: true });
+		}
 		return view;
 	}
 
@@ -386,7 +455,11 @@ export async function openSyncStatusView(
 	} else {
 		view.bindToActiveFile();
 	}
-	await workspace.revealLeaf(leaf);
+	if (typeof revealLeaf === "function") {
+		await revealLeaf.call(workspace, leaf);
+	} else {
+		workspace.setActiveLeaf(leaf, { focus: true });
+	}
 	return view;
 }
 

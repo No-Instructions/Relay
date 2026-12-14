@@ -1,3 +1,4 @@
+import { describe, expect, test } from "@jest/globals";
 import {
 	classifyRenameSyncAction,
 	collectIgnoredRemoteEntries,
@@ -5,6 +6,7 @@ import {
 	isContainedVaultPath,
 	isIgnoredVaultPath,
 	isIgnoredVirtualPath,
+	type RenameSyncAction,
 } from "./ignoredFolderPolicy";
 import {
 	SyncType,
@@ -43,7 +45,7 @@ describe("ignored folder policy", () => {
 		expect(isIgnoredVirtualPath("secret/.relayignore", new Set())).toBe(true);
 	});
 
-	test.each([
+	test.each<[RenameSyncAction, Parameters<typeof classifyRenameSyncAction>[0]]>([
 		[
 			"remove-sync-metadata",
 			{
@@ -80,7 +82,7 @@ describe("ignored folder policy", () => {
 				newIgnored: true,
 			},
 		],
-	] as const)("classifies rename as %s", (expected, input) => {
+	])("classifies rename as %s", (expected, input) => {
 		expect(classifyRenameSyncAction(input)).toBe(expected);
 	});
 

@@ -1,6 +1,6 @@
 // This file is the Obsidian Live variant of the token store.
 import { TokenStore } from "./TokenStore";
-import type { TokenInfo } from "./TokenStore";
+import type { RefreshContext, TokenInfo } from "./TokenStore";
 import type { TimeProvider } from "./TimeProvider";
 import { LoginManager } from "./LoginManager";
 import { curryLog } from "./debug";
@@ -15,34 +15,51 @@ import {
 	S3RemoteCanvas,
 } from "./S3RN";
 import { customFetch, getRelayRequestHeaders } from "./customFetch";
+import { rethrowSyncTransportError } from "./background-sync/errors";
+import { httpErrorFromResponse } from "./HttpError";
 
 function getJwtExpiryFromClientToken(clientToken: ClientToken): number {
 	// lol this is so fake
 	return clientToken.expiryTime || 0;
 }
 
-function withLoginManager(
-	loginManager: LoginManager,
-	deviceId: string,
-	// eslint-disable-next-line @typescript-eslint/no-explicit-any
-	fn: (...args: any[]) => void,
-) {
-	// eslint-disable-next-line @typescript-eslint/no-explicit-any
-	return (...args: any[]) => fn(loginManager, deviceId, ...args);
+function fileTokenKey(
+	documentId: string,
+	fileHash: string,
+	contentType: string,
+	contentLength: number,
+): string {
+	// Read and upload grants can differ even for identical file content.
+	return JSON.stringify([documentId, fileHash, contentType, contentLength]);
 }
 
-async function refresh(
+function withLoginManager<Args extends unknown[]>(
+	loginManager: LoginManager,
+	deviceId: string,
+	fn: (
+		loginManager: LoginManager,
+		deviceId: string,
+		...args: Args
+	) => void | Promise<void>,
+) {
+	return (...args: Args) => {
+		void fn(loginManager, deviceId, ...args);
+	};
+}
+
+export async function refresh(
 	loginManager: LoginManager,
 	deviceId: string,
 	documentId: string,
 	onSuccess: (clientToken: ClientToken) => void,
 	onError: (err: Error) => void,
+	context?: RefreshContext<ClientToken>,
 ) {
 	const debug = curryLog("[TokenStore][Refresh]", "debug");
 	const error = curryLog("[TokenStore][Refresh]", "error");
 	debug(`${documentId}`);
 	const entity: S3RNType = S3RN.decode(documentId);
-	let payloadObj: Record<string, string>;
+	let payloadObj: Record<string, string | boolean>;
 	if (entity instanceof S3RemoteDocument) {
 		payloadObj = {
 			docId: entity.documentId,
@@ -78,6 +95,10 @@ async function refresh(
 	if (deviceId) {
 		payloadObj.device = deviceId;
 	}
+	if (context?.reconcile && context.heldToken?.token) {
+		// Submitting the held token asks the server to bypass its auth cache.
+		payloadObj.supersede = context.heldToken.token;
+	}
 	const payload = JSON.stringify(payloadObj);
 	const headers = {
 		Authorization: `Bearer ${loginManager.user?.token}`,
@@ -90,11 +111,13 @@ async function refresh(
 			method: "POST",
 			headers: headers,
 			body: payload,
-		});
+			relayNetworkDomain: "api",
+		}).catch(rethrowSyncTransportError);
 
 		if (!response.ok) {
-			debug(response.status, await response.text());
-			onError(Error(`Received status code ${response.status} from an API.`));
+			const body = await response.text();
+			debug(response.status, body);
+			onError(httpErrorFromResponse(response.status, body));
 			return;
 		}
 
@@ -145,12 +168,15 @@ export class LiveTokenStore extends TokenStore<ClientToken> {
 		contentType: string,
 		contentLength: number,
 	): Promise<FileToken> {
-		const key = `${documentId}${fileHash}`;
+		if (this.isDestroyed()) {
+			return Promise.reject(this.getDestroyedError());
+		}
+		const key = fileTokenKey(documentId, fileHash, contentType, contentLength);
 		const activePromise = this._activePromises.get(key);
 		if (activePromise) {
 			return activePromise as Promise<FileToken>;
 		}
-		this.tokenMap.set(documentId, {
+		this.tokenMap.set(key, {
 			token: null,
 			expiryTime: 0,
 			attempts: 0,
@@ -162,20 +188,26 @@ export class LiveTokenStore extends TokenStore<ClientToken> {
 			contentLength,
 		)
 			.then((newToken: FileToken) => {
+				if (this.isDestroyed()) {
+					throw this.getDestroyedError();
+				}
 				const expiryTime = this.getJwtExpiry(newToken);
-				// eslint-disable-next-line @typescript-eslint/no-non-null-assertion
 				const existing = this.tokenMap.get(key)!;
-				this.tokenMap.set(fileHash, {
+				this.tokenMap.set(key, {
 					...existing,
 					token: newToken,
 					expiryTime,
-				} as TokenInfo<FileToken>);
-				this._activePromises.delete(key);
+				});
 				return newToken;
 			})
 			.catch((err: Error) => {
-				this._activePromises.delete(key);
+				if (this.isDestroyed()) {
+					throw this.getDestroyedError();
+				}
 				throw err;
+			})
+			.finally(() => {
+				this._activePromises?.delete(key);
 			});
 		this._activePromises.set(key, sharedPromise);
 		return sharedPromise;
@@ -187,6 +219,9 @@ export class LiveTokenStore extends TokenStore<ClientToken> {
 		contentType: string,
 		contentLength: number,
 	): Promise<FileToken> {
+		if (this.isDestroyed()) {
+			throw this.getDestroyedError();
+		}
 		const debug = curryLog("[TokenStore][Fetch]", "debug");
 		debug(`${documentId}`);
 		const entity: S3RNType = S3RN.decode(documentId);
@@ -220,12 +255,16 @@ export class LiveTokenStore extends TokenStore<ClientToken> {
 			method: "POST",
 			headers: headers,
 			body: payload,
+			relayNetworkDomain: "api",
 		});
 
 		if (!response.ok) {
-			debug(response.status, await response.text());
-			const responseJSON = await response.json();
-			throw new Error(responseJSON.error);
+			// Read the body once — it can only be consumed a single time — and
+			// classify by HTTP status so callers can tell a transient server
+			// failure (retryable) from a permission-class refusal (not).
+			const body = await response.text();
+			debug(response.status, body);
+			throw httpErrorFromResponse(response.status, body);
 		}
 
 		const clientToken = (await response.json()) as FileToken;
@@ -238,9 +277,17 @@ export class LiveTokenStore extends TokenStore<ClientToken> {
 		contentType: string,
 		contentLength: number,
 	): Promise<FileToken> {
-		const key = `${documentId}${fileHash}`;
+		if (this.isDestroyed()) {
+			return Promise.reject(this.getDestroyedError());
+		}
+		const key = fileTokenKey(documentId, fileHash, contentType, contentLength);
 		const tokenInfo = this.tokenMap.get(key);
-		if (tokenInfo && tokenInfo.token && this.isTokenValid(tokenInfo)) {
+		// Leave time to exchange the cached token for a transfer URL.
+		if (
+			tokenInfo?.token &&
+			this.isTokenValid(tokenInfo) &&
+			!this.shouldRefresh(tokenInfo)
+		) {
 			this.log("token was valid, cache hit!");
 			this._activePromises.delete(key);
 			return Promise.resolve(tokenInfo.token as FileToken);
@@ -251,5 +298,11 @@ export class LiveTokenStore extends TokenStore<ClientToken> {
 			contentType,
 			contentLength,
 		);
+	}
+
+	override destroy(): void {
+		super.destroy();
+		this.loginManager = null as unknown as typeof this.loginManager;
+		this.deviceId = null as unknown as typeof this.deviceId;
 	}
 }

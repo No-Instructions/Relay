@@ -10,7 +10,7 @@ import type {
 	MachineDefinition,
 	EventHandler,
 } from "./types";
-import { normalizeToCandidates } from "./machine-interpreter";
+import { normalizeToCandidates } from "../hsm/interpreter";
 
 // =============================================================================
 // Types
@@ -53,7 +53,7 @@ export function toMermaid(machine: MachineDefinition): string {
 	}
 
 	// Initial state
-	lines.push(`  [*] --> ${mermaidId("unloaded" as StatePath)}`);
+	lines.push(`  [*] --> ${mermaidId("unloaded")}`);
 
 	// Edges
 	for (const edge of edges) {

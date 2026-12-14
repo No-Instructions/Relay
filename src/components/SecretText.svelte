@@ -3,6 +3,7 @@
 	import { Notice, debounce, setIcon } from "obsidian";
 	import { createEventDispatcher } from "svelte";
 
+	import { ownerWin } from "./ownerWindow";
 	// Event dispatcher
 	const dispatch = createEventDispatcher();
 
@@ -14,6 +15,7 @@
 	export let copyOnClick: boolean = true;
 	export let successMessage: string = "Copied to clipboard";
 	export let invalid: boolean = false;
+	export let name: string | undefined = undefined;
 
 	// Internal state
 	let showSecret = writable(false);
@@ -68,7 +70,7 @@
 			.then(() => {
 				new Notice(successMessage);
 				showClipboardIcon.set(true);
-				setTimeout(() => {
+				ownerWin(rootEl).setTimeout(() => {
 					showClipboardIcon.set(false);
 				}, 800);
 			})
@@ -76,13 +78,15 @@
 				console.error("Failed to copy: ", err);
 			});
 	}
+	let rootEl: HTMLElement;
 </script>
 
-<div class="input-with-icon">
+<div class="input-with-icon" bind:this={rootEl}>
 	{#if $showSecret}
 		<input
 			{value}
 			{placeholder}
+			{name}
 			type="text"
 			{readonly}
 			on:click={copyOnClick ? debounce(copyValue) : null}
@@ -98,6 +102,7 @@
 		<input
 			{value}
 			{placeholder}
+			{name}
 			type="password"
 			{readonly}
 			on:click={copyOnClick ? debounce(copyValue) : null}

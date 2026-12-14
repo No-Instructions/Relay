@@ -18,8 +18,8 @@
  * never race its saves.
  */
 export interface FrontMatterPrimitives {
-	parse: (yaml: string) => any;
-	stringify: (obj: any) => string;
+	parse: (yaml: string) => unknown;
+	stringify: (obj: unknown) => string;
 	getFrontMatterInfo: (content: string) => {
 		exists: boolean;
 		frontmatter: string;
@@ -60,19 +60,15 @@ export interface LCAState {
 	/** Metadata at sync point */
 	meta: MergeMetadata;
 
-	/** Yjs state vector at this point, derived from snapshot when restored. */
-	stateVector: Uint8Array;
-
 	/** Yjs snapshot at this point, including insert clocks and delete set. */
-	snapshot?: Uint8Array;
+	snapshot: Uint8Array;
 }
 
 /** Lightweight LCA metadata for in-memory caching (no contents string). */
 export interface LCAMeta {
 	meta: MergeMetadata;
+	/** Absent for canvas records, whose LCA carries no Yjs snapshot. */
 	snapshot?: Uint8Array;
-	/** Existing records may have only state vectors; new metadata uses snapshots. */
-	stateVector?: Uint8Array;
 }
 
 // =============================================================================
@@ -86,14 +82,10 @@ export interface LCAMeta {
 export interface Fork {
 	/** localDoc content before changes were ingested */
 	base: string;
-	/** Y.js state vector of localDoc at fork point */
-	localStateVector: Uint8Array;
-	/** Y.js state vector of remoteDoc at fork point */
-	remoteStateVector: Uint8Array;
 	/** Yjs snapshot of localDoc at fork point */
-	localSnapshot?: Uint8Array;
+	localSnapshot: Uint8Array;
 	/** Yjs snapshot of remoteDoc at fork point */
-	remoteSnapshot?: Uint8Array;
+	remoteSnapshot: Uint8Array;
 	/** What created this fork */
 	origin: string;
 	/** When the fork was created (ms since epoch) */
@@ -102,17 +94,30 @@ export interface Fork {
 	captureMark: number;
 	/** Transform function from vault.process (machine-edit forks only) */
 	machineEditFn?: (data: string) => string;
+	/**
+	 * A machine edit derived from a change that arrived from the server.
+	 * The vault where the change was made publishes the same edit; the
+	 * reconcile waits for it, so this copy becomes a no-op instead of a
+	 * second insertion.
+	 */
+	awaitsPublisher?: boolean;
 }
 
+/**
+ * A fork as stored between sessions. A restored fork reconciles without the
+ * transform and without the publisher hold of the fork it came from: both
+ * speak for the moment the fork was made, and a restored fork reconciles
+ * only after the provider has synced again, by which time a copy the
+ * publisher made before the restart is in the remote state for the merge
+ * to find.
+ */
 export interface PersistedFork {
 	/** localDoc content before changes were ingested */
 	base: string;
+	/** Absent only on records written before snapshots were persisted. */
 	localSnapshot?: Uint8Array | null;
+	/** Absent only on records written before snapshots were persisted. */
 	remoteSnapshot?: Uint8Array | null;
-	/** Existing records may have only state vectors; new writes use snapshots. */
-	localStateVector?: Uint8Array;
-	/** Existing records may have only state vectors; new writes use snapshots. */
-	remoteStateVector?: Uint8Array;
 	origin: string;
 	created: number;
 	captureMark: number;
@@ -141,8 +146,48 @@ export interface SyncStatus {
 	guid: string;
 	status: SyncStatusType;
 	diskMtime: number;
-	localStateVector: Uint8Array;
-	remoteStateVector: Uint8Array;
+	localSnapshot: Uint8Array;
+	remoteSnapshot: Uint8Array;
+}
+
+/**
+ * Core signals shared by every sync machine, pocketed when the machine
+ * cannot act, never dropped. Domain events (CM6_CHANGE, canvas LOAD,
+ * DISK_CHANGED, …) remain per-machine and are not part of the shared
+ * contract: a disk observation's shape is the machine's own — the document
+ * machine's carries the observed content so it never re-reads a moved
+ * file, while the canvas machine reads disk inside its own evaluation.
+ */
+export type SyncMachineSignal =
+	| { type: "SERVER_AHEAD"; head: YjsSnapshot }
+	| { type: "PROVIDER_SYNCED" }
+	| { type: "DOWNLOAD_COMPLETE" }
+	| { type: "DOWNLOAD_FAILED" };
+
+/** Work-relevant state read before selecting work for a file. */
+export interface SyncWorkState {
+	/** A user surface owns the file (editor lock, attached view). */
+	userLock: boolean;
+	/** A transfer or signal the machine holds is unsettled. */
+	workPending: boolean;
+	/** A merge base exists. */
+	baseline: boolean;
+}
+
+/**
+ * The one CRDT surface every synced file type's decision-owner presents.
+ * The markdown machine and the canvas machine keep their domain-specific
+ * internals but answer this contract identically; `compareServerHead` is
+ * its defining obligation — cold-answerable from persisted state, with no
+ * materialization and no persistence loads.
+ */
+export interface SyncMachine {
+	getSyncStatus(): SyncStatus;
+	getWorkState(): SyncWorkState;
+	send(signal: SyncMachineSignal): void;
+	compareServerHead(head: YjsSnapshot): "ahead" | "current" | "unknown";
+	/** Retain a head the machine is already current with, without acting. */
+	noteServerHead(head: YjsSnapshot): void;
 }
 
 export interface MergeState {
@@ -158,17 +203,23 @@ export interface MergeState {
 	/** Current disk metadata */
 	disk: MergeMetadata | null;
 
-	/** Current local CRDT state vector */
-	localStateVector: Uint8Array | null;
+	/** Current local CRDT head snapshot */
+	localSnapshot: Uint8Array | null;
 
-	/** Current remote CRDT state vector */
-	remoteStateVector: Uint8Array | null;
+	/** Current remote CRDT head snapshot */
+	remoteSnapshot: Uint8Array | null;
 
 	/** Current HSM state path (e.g., "idle.synced", "active.tracking") */
 	statePath: StatePath;
 
 	/** Error information if in error state */
 	error?: Error;
+
+	/**
+	 * Whether the stored error is retryable (transport-caused, re-arms on new
+	 * information) or permanent. Present only while `error` is set.
+	 */
+	errorRetryable?: boolean;
 
 	/**
 	 * Deferred conflict tracking.
@@ -207,16 +258,25 @@ export interface MergeState {
 }
 
 // =============================================================================
+// Access Mode
+// =============================================================================
+
+/** Content-write permission for a document session. */
+export type ActiveAccessMode = "write" | "read";
+
+// =============================================================================
 // State Path Types (Discriminated Union)
 // =============================================================================
 
 export type StatePath =
 	| "unloaded"
+	| "destroyed"
 	| "loading"
 	| "idle.loading"
 	| "idle.loadingDiskContents"
 	| "idle.synced"
 	| "idle.localAhead"
+	| "idle.reading"
 	| "idle.remoteAhead"
 	| "idle.diskAhead"
 	| "idle.diverged"
@@ -228,6 +288,9 @@ export type StatePath =
 	| "active.entering.awaitingPersistence"
 	| "active.entering.reconciling"
 	| "active.tracking"
+	| "active.reading"
+	| "active.reading.repairing"
+	| "active.reading.stashing"
 	| "active.merging.twoWay"
 	| "active.merging.threeWay"
 	| "active.conflict.bannerShown"
@@ -262,6 +325,23 @@ export interface AcquireLockEvent {
 	 * when DISK_CHANGED fires and dirty === false (auto-save has flushed).
 	 */
 	editorViewRef?: EditorViewRef;
+	/** Omitted means the machine asks its getAccessMode callback. */
+	accessMode?: ActiveAccessMode;
+}
+
+/** Write access ended for an open document; enters active.reading. */
+export interface DemoteToReadEvent {
+	type: "DEMOTE_TO_READ";
+}
+
+/** Write access returned for an open document; a held fork is presented first. */
+export interface PromoteToWriteEvent {
+	type: "PROMOTE_TO_WRITE";
+}
+
+/** User action: discard the preserved fork and rebuild localDoc from the replica. */
+export interface DiscardLocalForkEvent {
+	type: "DISCARD_LOCAL_FORK";
 }
 
 export interface ReleaseLockEvent {
@@ -301,12 +381,42 @@ export interface CM6ChangeEvent {
 	type: "CM6_CHANGE";
 	changes: PositionedChange[];
 	docText: string;
+	/** Editor contents before this change, for reconciliation of input during load. */
+	beforeText?: string;
 	viewId?: string;
 	userEvent?: string;
 }
 
 export interface ProviderSyncedEvent {
 	type: "PROVIDER_SYNCED";
+}
+
+/**
+ * A requested content download settled: the fetched full state has been
+ * applied to the remote replica. Carries the same conclusion as a provider
+ * session reaching synced — remote state is now known — and every state
+ * handles it identically to PROVIDER_SYNCED.
+ */
+export interface DownloadCompleteEvent {
+	type: "DOWNLOAD_COMPLETE";
+}
+
+/** A requested content download settled without delivering state. */
+export interface DownloadFailedEvent {
+	type: "DOWNLOAD_FAILED";
+}
+
+/**
+ * The server holds a head for this document that the machine may not have.
+ * A core signal shared by every sync machine: states that cannot act on it
+ * pocket the newest head; acting states compare it against the machine's
+ * own basis and request convergence work when the two are not provably
+ * converged.
+ */
+export interface ServerAheadEvent {
+	type: "SERVER_AHEAD";
+	/** The server head — the YjsSnapshot the server holds for this document. */
+	head: YjsSnapshot;
 }
 
 export interface RecoverLCAEvent {
@@ -356,13 +466,16 @@ export interface SetModeIdleColdEvent {
 // User Events
 export interface ResolveEvent {
 	type: "RESOLVE";
+	/** The conflict the contents answer. An id that is not the held conflict's is refused. */
+	conflictId?: string;
 	contents: string;
 }
 
-export interface ResolveHunkEvent {
-	type: "RESOLVE_HUNK";
-	hunkId: string;
-	resolution: "ours" | "theirs" | "both" | "neither";
+/** One decision on a block of the held conflict. Nothing is written by it. */
+export interface DecideBlockEvent {
+	type: "DECIDE_BLOCK";
+	blockId: string;
+	decision: BlockDecision;
 }
 
 export interface DismissConflictEvent {
@@ -383,10 +496,23 @@ export interface PersistenceLoadedEvent {
 	lca: LCAState | null;
 	/** Last known disk metadata from persisted HSM state. */
 	disk?: MergeMetadata | null;
-	/** Persisted local head snapshot. State vectors are fallback metadata only. */
+	/**
+	 * Metadata for the file as observed in THIS session, captured by the
+	 * caller at the moment it requested the persisted record.
+	 *
+	 * It travels on the same event as `disk` on purpose. The persisted record
+	 * only says what the file looked like when the document last settled; it
+	 * cannot reveal a change made while the plugin was not running. Delivering
+	 * the session observation separately makes the load-time verdict depend on
+	 * delivery order, and a state that ignores the separate report settles as
+	 * synced from the persisted record compared against itself. Carried here,
+	 * the verdict cannot be reached without it.
+	 *
+	 * `hash` is absent when only the modification time was available.
+	 */
+	observedDisk?: { mtime: number; hash?: string } | null;
+	/** Persisted local head snapshot. */
 	localSnapshot?: Uint8Array | null;
-	/** Existing records may have only state vectors. */
-	localStateVector?: Uint8Array | null;
 	deferredConflict?: {
 		diskHash: string;
 		localHash: string;
@@ -403,8 +529,8 @@ export interface PersistenceSyncedEvent {
 export interface EnrollmentCompleteEvent {
 	type: "ENROLLMENT_COMPLETE";
 	lca: LCAState;
-	localStateVector: Uint8Array;
-	remoteStateVector?: Uint8Array | null;
+	localSnapshot: Uint8Array;
+	remoteSnapshot?: Uint8Array | null;
 }
 
 export interface MergeSuccessEvent {
@@ -412,15 +538,17 @@ export interface MergeSuccessEvent {
 	newLCA: LCAState;
 }
 
+/**
+ * A conflict raised by event. It carries what each side is and the situation;
+ * the handler fills in nothing that is missing.
+ */
 export interface MergeConflictEvent {
 	type: "MERGE_CONFLICT";
 	origin?: string;
-	base: string;
-	ours: string;
-	theirs: string;
-	oursLabel?: string;
-	theirsLabel?: string;
-	conflictRegions?: ConflictRegion[];
+	situation: ConflictSituation;
+	base: string | null;
+	ours: ConflictSide;
+	theirs: ConflictSide;
 }
 
 export interface DriftCheckEvent {
@@ -444,9 +572,7 @@ export type IdleMergeCompleteEvent =
 	| { type: "IDLE_MERGE_COMPLETE"; success: true; newLCA: LCAState; source: "remote" | "disk" | "threeWay" }
 	| { type: "IDLE_MERGE_COMPLETE"; success: false; error?: Error; source: "remote" | "disk" | "threeWay" };
 
-// Diagnostic Events (from Obsidian monkeypatches)
-// These events are informational only - they don't trigger state transitions.
-// They provide visibility into Obsidian's internal file handling for debugging.
+// Obsidian lifecycle events (from monkeypatches). Most are diagnostic only.
 
 /**
  * Fired when Obsidian's loadFileInternal is called.
@@ -457,11 +583,11 @@ export interface ObsidianLoadFileInternalEvent {
 	/** True if this is the initial file load (not a reload) */
 	isInitialLoad: boolean;
 	/** True if the editor has unsaved changes */
-	dirty: boolean;
+	dirty?: boolean;
 	/** True if disk content differs from lastSavedData */
 	contentChanged: boolean;
 	/** True if three-way merge will be triggered (dirty && contentChanged && isPlaintext) */
-	willMerge: boolean;
+	willMerge?: boolean;
 }
 
 /**
@@ -470,10 +596,10 @@ export interface ObsidianLoadFileInternalEvent {
  * arrives before the view finishes loading and before any downstream
  * ACQUIRE_LOCK or three-way merge runs.
  *
- * When `clear=true` Obsidian is doing a fresh load (initial open, external
- * edit, file switch). That's the authoritative disk→CRDT ingest point.
- * When `clear=false` the call is an internal state update (metadata
- * renderer, properties panel). Treat it as informational.
+ * `diskReload` identifies calls made by
+ * `loadFileInternal(..., isInitialLoad=false)`, including external reloads where
+ * Obsidian passes `clear=false`. Those calls are the authoritative disk→CRDT
+ * ingest point. Initial loads still reconcile through active entry.
  */
 export interface ObsidianSetViewDataEvent {
 	type: "OBSIDIAN_SET_VIEW_DATA";
@@ -481,6 +607,8 @@ export interface ObsidianSetViewDataEvent {
 	data: string;
 	/** `true` when Obsidian is replacing the whole view, `false` for updates. */
 	clear: boolean;
+	/** Present when the call reloads disk into an already-open view. */
+	diskReload?: true;
 }
 
 /**
@@ -556,6 +684,9 @@ export type MergeEvent =
 	| SaveCompleteEvent
 	| CM6ChangeEvent
 	| ProviderSyncedEvent
+	| ServerAheadEvent
+	| DownloadCompleteEvent
+	| DownloadFailedEvent
 	| RecoverLCAEvent
 	| ConnectedEvent
 	| DisconnectedEvent
@@ -565,10 +696,14 @@ export type MergeEvent =
 	| SetModeIdleColdEvent
 	// User
 	| ResolveEvent
-	| ResolveHunkEvent
+	| DecideBlockEvent
 	| DismissConflictEvent
 	| OpenDiffViewEvent
 	| CancelEvent
+	| DiscardLocalForkEvent
+	// Permission transitions
+	| DemoteToReadEvent
+	| PromoteToWriteEvent
 	// Internal
 	| PersistenceLoadedEvent
 	| PersistenceSyncedEvent
@@ -615,7 +750,23 @@ export interface WriteDiskEffect {
 	type: "WRITE_DISK";
 	guid: string;
 	contents: string;
+	/** This write is the explicit shared-version restore chosen by a Reader. */
+	readerRepair?: true;
+	/** Hash of the bytes this effect intends to write. */
+	hash?: string;
 	mtime?: number;
+	/**
+	 * The disk record the merge that produced this write was predicated on.
+	 * The executor validates the file still matches it before overwriting;
+	 * absent when the machine held no disk observation at decision time.
+	 */
+	expectedDisk?: { hash: string; mtime: number };
+}
+
+/** Save the current Reader document through the host's normal save queue. */
+export interface SaveReaderDocumentEffect {
+	type: "SAVE_READER_DOCUMENT";
+	guid: string;
 }
 
 export interface PersistStateEffect {
@@ -629,24 +780,21 @@ export interface SyncToRemoteEffect {
 	update: Uint8Array;
 }
 
+/**
+ * Request a background provider sync session so the document converges
+ * with the server. Emitted when the machine learns of server-side state
+ * it cannot reach through a live provider connection; the host translates
+ * it into a background-sync session request.
+ */
+export interface EnqueueSyncEffect {
+	type: "ENQUEUE_SYNC";
+	guid: string;
+}
+
 export interface StatusChangedEffect {
 	type: "STATUS_CHANGED";
 	guid: string;
 	status: SyncStatus;
-}
-
-/**
- * Positioned conflict region with character offsets for CM6 decorations.
- */
-export interface PositionedConflict {
-	/** Character position where conflict starts in editor */
-	localStart: number;
-	/** Character position where conflict ends in editor */
-	localEnd: number;
-	/** Content from ours (editor/CRDT) version */
-	oursContent: string;
-	/** Content from theirs (disk/remote) version */
-	theirsContent: string;
 }
 
 /**
@@ -670,36 +818,57 @@ export interface DiagnosticEffect {
 	detail?: Record<string, unknown>;
 }
 
+/**
+ * A read-mode repair replaced a Reader's local edit with the shared version.
+ * `contentHash` identifies the replaced text in the log stream.
+ */
+export interface ReaderEditOverwrittenEffect {
+	type: "READER_EDIT_OVERWRITTEN";
+	guid: string;
+	path: string;
+	contentHash: string;
+	/**
+	 * Where the replaced text came from: a write to the closed note on disk,
+	 * or the buffer of an open editor. A disk overwrite is surfaced to the
+	 * person; an editor restore is already visible in the pane.
+	 */
+	source: "disk" | "editor";
+}
+
 export type MergeEffect =
 	| DispatchCM6Effect
 	| SetCM6Effect
 	| WriteDiskEffect
+	| SaveReaderDocumentEffect
 	| PersistStateEffect
 	| SyncToRemoteEffect
+	| EnqueueSyncEffect
 	| StatusChangedEffect
 	| RequestProviderSyncEffect
 	| RequestHibernateEffect
-	| DiagnosticEffect;
+	| DiagnosticEffect
+	| ReaderEditOverwrittenEffect;
 
 // =============================================================================
 // Persistence Types
 // =============================================================================
 
 export interface PersistedMergeState {
+	/** Absent on document records; discriminates against canvas records. */
+	kind?: undefined;
 	guid: string;
 	path: string;
+	/** Owning shared folder. Records without it predate folder scoping. */
+	folder?: string;
 	lca: {
 		contents: string;
 		hash: string;
 		mtime: number;
+		/** Absent only on records written before snapshots were persisted. */
 		snapshot?: Uint8Array;
-		/** Existing records may have only state vectors; new writes use snapshots. */
-		stateVector?: Uint8Array;
 	} | null;
 	disk: MergeMetadata | null;
 	localSnapshot?: Uint8Array | null;
-	/** Existing records may have only state vectors; new writes use snapshots. */
-	localStateVector?: Uint8Array | null;
 	lastStatePath: StatePath;
 	deferredConflict?: {
 		diskHash: string;
@@ -709,15 +878,95 @@ export interface PersistedMergeState {
 	persistedAt: number;
 }
 
-/** Lightweight projection of PersistedMergeState without heavy fields (lca.contents, fork body). */
-export interface PersistedStateMeta {
+/**
+ * A canvas record in the same HSMStore states store, discriminated by
+ * `kind`. The LCA is the formatted canvas JSON on which disk and the
+ * canvas localDoc last agreed. lastStatePath is opaque at the schema
+ * level — canvas state paths are not document StatePaths, so consumers
+ * must discriminate on `kind` before interpreting it.
+ */
+export interface PersistedCanvasState {
+	kind: "canvas";
 	guid: string;
 	path: string;
+	/** Owning shared folder. */
+	folder: string;
+	lca: {
+		contents: string;
+		hash: string;
+		mtime: number;
+	} | null;
+	disk: MergeMetadata | null;
+	/**
+	 * The canvas localDoc's head at persist time. Lets a server head be
+	 * classified against a hibernated canvas without waking it.
+	 */
+	localSnapshot?: Uint8Array | null;
+	lastStatePath: string;
+	persistedAt: number;
+}
+
+/** Any record shape held by the HSMStore states store. */
+export type PersistedHSMRecord = PersistedMergeState | PersistedCanvasState;
+
+/**
+ * The lifecycle slice a non-document file type registers with
+ * MergeManager: enough for the shared hibernation substrate (warm slots,
+ * hibernate timers, LRU eviction, warm leases, the wake queue, and
+ * buffered remote updates) to drive it. Documents remain on their
+ * MergeManagerDocument path; canvases implement this today, and future
+ * file types implement it to inherit the lifecycle.
+ */
+export interface ManagedFile {
+	readonly guid: string;
+	readonly destroyed: boolean;
+	/** Whether the working form (local YDoc + persistence) is in memory. */
+	isWarm(): boolean;
+	/** Build the working form (idempotent). */
+	wake(): void;
+	/**
+	 * Release the working form. Returns false to defer — in-flight work,
+	 * a held lock, or an unsettled machine — and the manager reschedules.
+	 */
+	tryHibernate(): boolean;
+	/** Apply remote update bytes to the file's provider-facing doc. */
+	applyRemoteUpdate(update: Uint8Array): void;
+}
+
+/**
+ * Per-guid conflict surface registered with MergeManager. Documents
+ * register a MergeHSM-backed provider when their HSM is created;
+ * canvases register one once snapshot ingestion can materialize
+ * conflicts. Payload shapes are the provider's dialect — text hunks for
+ * documents, per-item fields for canvases — and consumers address the
+ * dialect they know. A guid with no provider has no conflict surface.
+ */
+export interface ConflictProvider {
+	/** Wake and prepare state, then snapshot the conflict for UI/debug. */
+	getConflictInfo(): Promise<unknown>;
+	/**
+	 * Apply fully resolved content to the conflict with this id; resolves to
+	 * the resulting state label. An id that is not the current conflict's is refused.
+	 */
+	resolveConflict(conflictId: string, contents: string): Promise<string>;
+	/**
+	 * Record one decision on a part of the conflict with this id. Nothing is
+	 * written until every disagreement has an answer.
+	 */
+	decideConflictBlock(conflictId: string, blockId: string, decision: unknown): Promise<string>;
+}
+
+/** Lightweight projection of PersistedMergeState without heavy fields (lca.contents, fork body). */
+export interface PersistedStateMeta {
+	/** Present ("canvas") when the record belongs to a CanvasHSM. */
+	kind?: "canvas";
+	guid: string;
+	path: string;
+	/** Owning shared folder. Records without it predate folder scoping. */
+	folder?: string;
 	lcaMeta: LCAMeta | null;
 	disk: MergeMetadata | null;
 	localSnapshot?: Uint8Array | null;
-	/** Existing records may have only state vectors; new metadata uses snapshots. */
-	localStateVector?: Uint8Array | null;
 	lastStatePath: StatePath;
 	deferredConflict?: {
 		diskHash: string;
@@ -732,8 +981,13 @@ export interface PersistedStateMeta {
 // =============================================================================
 
 // Re-export TimeProvider from existing module for consistency
+import type { BlockDecision, ConflictSide, ConflictSituation } from "./conflictValue";
 import type { TimeProvider } from "../TimeProvider";
 export type { TimeProvider };
+
+import type { YjsSnapshot } from "./snapshots";
+import type { InvariantViolation } from "./invariants/types";
+export type { YjsSnapshot };
 
 // Import Y.Doc type for remoteDoc
 import type * as Y from "yjs";
@@ -782,6 +1036,10 @@ export interface IYDocPersistence {
 	 * @returns true if initialization happened, false if already initialized
 	 */
 	initializeFromRemote?(update: Uint8Array, origin?: unknown): Promise<boolean>;
+	/** Delete every stored row for this document so a rebuild starts empty. */
+	clearDocumentData?(): Promise<void>;
+	/** Persist a non-monotonic local CRDT mutation without replaying old deletions. */
+	rewriteState?(mutate: () => void): Promise<void>;
 	/**
 	 * OpCapture instance managed by this persistence layer.
 	 * Initialized during the persistence sync lifecycle when captureOpts
@@ -807,7 +1065,7 @@ export interface PersistenceMetadata {
  */
 export interface CaptureOpts {
 	scope: string;
-	trackedOrigins: Set<any>;
+	trackedOrigins: Set<unknown>;
 	captureTimeout?: number;
 }
 
@@ -842,6 +1100,8 @@ export interface DiskContent {
 export type DiskLoader = () => Promise<DiskContent>;
 
 export interface MergeHSMConfig {
+	/** Complete the durable state write before altering retained history. */
+	persistStateBarrier?: (state: PersistedMergeState) => Promise<void>;
 	/** Document GUID */
 	guid: string;
 
@@ -877,6 +1137,7 @@ export interface MergeHSMConfig {
 	 */
 	createPersistence: CreatePersistence;
 
+
 	/**
 	 * Metadata to store on the persistence for recovery/debugging.
 	 * Set after persistence syncs.
@@ -898,11 +1159,28 @@ export interface MergeHSMConfig {
 	isProviderSynced?: () => boolean;
 
 	/**
+	 * Runtime invariant checking: "log" reports each violation as an
+	 * "[HSM invariant]" error line, "off" skips the checker. Defaults to "log"
+	 * while resource contracts are enabled, "off" otherwise.
+	 */
+	invariantChecks?: "off" | "log";
+
+	/**
+	 * Called with each invariant violation after it is logged. The checker
+	 * never throws: a violation raised inside a transition must not change
+	 * the transition. Tests collect violations here and fail afterwards.
+	 */
+	onInvariantViolation?: (violation: InvariantViolation) => void;
+
+	/**
 	 * Query whether the owning shared folder is currently connected.
 	 * Used during active entry to distinguish true offline mode from a
 	 * newly-created HSM that has not yet received its own CONNECTED event.
 	 */
 	isFolderConnected?: () => boolean;
+
+	/** Current content-write permission; absent means "write". */
+	getAccessMode?: () => ActiveAccessMode;
 
 	/**
 	 * When true, invoke sources return never-resolving promises instead of
@@ -947,39 +1225,35 @@ export interface ConflictRegion {
 export type MergeResult = MergeSuccess | MergeFailure;
 
 // =============================================================================
-// Declarative State Machine Types
+// Declarative State Machine Types (generic runtime bound to merge unions)
 // =============================================================================
 
+import type {
+	TransitionCandidate as HsmTransitionCandidate,
+	EventHandler as HsmEventHandler,
+	InvokeDef as HsmInvokeDef,
+	AlwaysCandidate as HsmAlwaysCandidate,
+	StateNode as HsmStateNode,
+	MachineHost,
+	GuardFn as HsmGuardFn,
+	ActionFn as HsmActionFn,
+	InvokeSourceFn as HsmInvokeSourceFn,
+	InterpreterConfig as HsmInterpreterConfig,
+} from "../hsm/types";
+
+export type { ActiveInvoke } from "../hsm/types";
+
 /** A single transition candidate: guard → actions → target */
-export type TransitionCandidate = {
-	target: StatePath;
-	/** Name in the guards table */
-	guard?: string;
-	/** Names in the actions table */
-	actions?: string[];
-	/** True = fire exit/entry on self-transition (default: false = internal) */
-	reenter?: boolean;
-};
+export type TransitionCandidate = HsmTransitionCandidate<StatePath>;
 
 /** Event handler: simple target, single candidate, or ordered array (first passing guard wins) */
-export type EventHandler = StatePath | TransitionCandidate | TransitionCandidate[];
+export type EventHandler = HsmEventHandler<StatePath>;
 
 /** Async service declaration — spawned on state entry, cancelled on state exit */
-export type InvokeDef = {
-	/** Name in the invokeSources table */
-	src: string;
-	/** Transition on successful completion */
-	onDone: EventHandler;
-	/** Transition on error (default: stay in state) */
-	onError?: EventHandler;
-};
+export type InvokeDef = HsmInvokeDef<StatePath>;
 
 /** Eventless transition — evaluated immediately on state entry after entry actions */
-export type AlwaysCandidate = {
-	target: StatePath;
-	guard?: string;
-	actions?: string[];
-};
+export type AlwaysCandidate = HsmAlwaysCandidate<StatePath>;
 
 export type ResourcePresence = "absent" | "optional" | "present";
 export type Residency = "awake" | "hibernated";
@@ -1005,20 +1279,14 @@ export interface CapabilityContract {
 	canPersistFullLca?: boolean;
 	canUseRemoteDoc?: boolean;
 	canUsePendingDiskContents?: boolean;
+	/** Whether local editor/machine/disk content may enter localDoc. */
+	canAcceptLocalContent?: boolean;
+	/** Whether local CRDT state may flow to remoteDoc / SYNC_TO_REMOTE. */
+	canSyncOutbound?: boolean;
 }
 
 /** A single state node in the machine definition */
-export type StateNode = {
-	/** Actions on entering this state */
-	entry?: string[];
-	/** Actions on exiting this state */
-	exit?: string[];
-	/** Event → transition mapping */
-	on?: Record<string, EventHandler>;
-	/** Async service (spawned on entry, cancelled on exit) */
-	invoke?: InvokeDef;
-	/** Eventless transitions (evaluated on entry after entry actions) */
-	always?: AlwaysCandidate[];
+export type StateNode = HsmStateNode<StatePath> & {
 	/** Diagnostic resource expectations for this state. */
 	resources?: ResourceContract;
 	/** Declarative capability metadata for tooling and diagnostics. */
@@ -1030,43 +1298,23 @@ export type MachineDefinition = Partial<Record<StatePath, StateNode>>;
 
 // Forward-reference MergeHSM to avoid circular imports — the interpreter
 // receives the HSM instance opaquely and passes it to guard/action/invoke functions.
-// eslint-disable-next-line @typescript-eslint/no-empty-interface
-export interface MachineHSM {
-	/** Current state path */
-	readonly statePath: StatePath;
-	/** Transition to a new state (updates _statePath, emits STATUS_CHANGED) */
-	setStatePath(target: StatePath): void;
-	/** Send an event to the HSM (re-enters handleEvent loop) */
-	send(event: MergeEvent): void;
-	/** Get the currently active invoke (for cancellation) */
-	getActiveInvoke(): ActiveInvoke | null;
-	/** Set the active invoke (for the interpreter to track) */
-	setActiveInvoke(invoke: ActiveInvoke | null): void;
-}
-
-/** Tracking structure for a running invoke */
-export interface ActiveInvoke {
-	id: string;
-	controller: AbortController;
-	/** Promise that resolves when the invoke completes (for awaitAsync compatibility) */
-	promise?: Promise<void>;
-}
+export type MachineHSM = MachineHost<StatePath, MergeEvent>;
 
 /** Guard function: returns true if the transition should proceed */
-export type GuardFn = (hsm: MachineHSM, event: MergeEvent) => boolean;
+export type GuardFn = HsmGuardFn<MachineHSM, MergeEvent>;
 
 /** Action function: performs a side effect on the HSM */
-export type ActionFn = (hsm: MachineHSM, event: MergeEvent) => void;
+export type ActionFn = HsmActionFn<MachineHSM, MergeEvent>;
 
 /** Invoke source function: async work spawned on state entry */
-export type InvokeSourceFn = (hsm: MachineHSM, signal: AbortSignal) => Promise<unknown>;
+export type InvokeSourceFn = HsmInvokeSourceFn<MachineHSM>;
 
 /** Configuration for the interpreter — lookup tables for named references */
-export interface InterpreterConfig {
-	guards: Record<string, GuardFn>;
-	actions: Record<string, ActionFn>;
-	invokeSources: Record<string, InvokeSourceFn>;
-}
+export type InterpreterConfig = HsmInterpreterConfig<
+	StatePath,
+	MachineHSM,
+	MergeEvent
+>;
 
 // =============================================================================
 // Serialization Helpers (for future recording support)
@@ -1086,11 +1334,11 @@ export interface SerializableSnapshot {
 			contents: string | null;
 			hash: string;
 			mtime: number;
-			stateVector: string; // base64
+			snapshot: string; // base64
 		} | null;
 		disk: MergeMetadata | null;
-		localStateVector: string | null; // base64
-		remoteStateVector: string | null; // base64
+		localSnapshot: string | null; // base64
+		remoteSnapshot: string | null; // base64
 		error?: string;
 		deferredConflict?: {
 			diskHash: string;

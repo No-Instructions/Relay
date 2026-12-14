@@ -21,14 +21,7 @@
     ]
   },
   "include": [
-    "**/*.ts"
-  ],
-  "exclude": [
-    "__tests__",
-    "**/*.test.ts",
-    "src/merge-hsm/testing",
-    "node_modules",
-    "vaults",
-    "archive"
+    "src/**/*.ts",
+    "relay-plugin-api.d.ts"
   ]
 }

@@ -1,7 +1,13 @@
 "use strict";
 
-import { requestUrl, type RequestUrlResponsePromise } from "obsidian";
-import { User } from "./User";
+import type { RequestUrlResponsePromise } from "obsidian";
+import {
+	User,
+	resolveProfileEmail,
+	resolveProfileName,
+	resolveProfilePicture,
+	type ProfileFileUrl,
+} from "./User";
 import PocketBase, {
 	BaseAuthStore,
 	type AuthProviderInfo,
@@ -11,10 +17,16 @@ import PocketBase, {
 import { RelayInstances, curryLog } from "./debug";
 import { Observable } from "./observable/Observable";
 
-import { customFetch, getRelayRequestHeaders } from "./customFetch";
+import {
+	customFetch,
+	getRelayRequestHeaders,
+	requestUrlWithMetrics,
+	setNetworkDomainUrls,
+} from "./customFetch";
 import { LocalAuthStore } from "./pocketbase/LocalAuthStore";
+import { routeRealtimeSubmit } from "./pocketbase/realtimeSubmit";
 import type { TimeProvider } from "./TimeProvider";
-import { FeatureFlagManager } from "./flagManager";
+import { type ServerFlags, FeatureFlagManager } from "./flagManager";
 import type { NamespacedSettings } from "./SettingsStorage";
 import { type EndpointManager } from "./EndpointManager";
 
@@ -62,9 +74,10 @@ interface NormalizedOAuthUser {
 /**
  * Normalizes OAuth2 user data from different providers into a consistent format
  */
-function normalizeOAuthUser(rawUser: any): NormalizedOAuthUser | null {
+function normalizeOAuthUser(rawUser: unknown): NormalizedOAuthUser | null {
+	const user = rawUser as Record<string, unknown>;
 	// Handle Google user
-	if ("email" in rawUser && "name" in rawUser && "given_name" in rawUser && "family_name" in rawUser) {
+	if ("email" in user && "name" in user && "given_name" in user && "family_name" in user) {
 		const googleUser = rawUser as GoogleUser;
 		return {
 			name: googleUser.name,
@@ -76,7 +89,7 @@ function normalizeOAuthUser(rawUser: any): NormalizedOAuthUser | null {
 	}
 
 	// Handle GitHub user
-	if ("email" in rawUser && "login" in rawUser && "avatar_url" in rawUser) {
+	if ("email" in user && "login" in user && "avatar_url" in user) {
 		const githubUser = rawUser as GitHubUser;
 		const nameParts = (githubUser.name || githubUser.login).split(' ');
 		return {
@@ -89,7 +102,7 @@ function normalizeOAuthUser(rawUser: any): NormalizedOAuthUser | null {
 	}
 
 	// Handle Microsoft user
-	if ("mail" in rawUser && "displayName" in rawUser) {
+	if ("mail" in user && "displayName" in user) {
 		const microsoftUser = rawUser as MicrosoftUser;
 		return {
 			name: microsoftUser.displayName,
@@ -101,7 +114,7 @@ function normalizeOAuthUser(rawUser: any): NormalizedOAuthUser | null {
 	}
 
 	// Handle OIDC user (standard OpenID Connect claims)
-	if ("email" in rawUser && "given_name" in rawUser && "family_name" in rawUser) {
+	if ("email" in user && "given_name" in user && "family_name" in user) {
 		const oidcUser = rawUser as OIDCUser;
 		return {
 			name: oidcUser.name || `${oidcUser.given_name} ${oidcUser.family_name}`,
@@ -126,16 +139,35 @@ function normalizeOAuthUser(rawUser: any): NormalizedOAuthUser | null {
 export function createUserFromOAuth(
 	id: string,
 	token: string,
-	authStoreModel: any,
-	rawUser?: GoogleUser | GitHubUser | MicrosoftUser | OIDCUser | any,
+	authStoreModel: {
+		name?: string;
+		email?: string;
+		picture?: string;
+	},
+	rawUser?: unknown,
+	getFileUrl?: ProfileFileUrl,
+	streamerMode = false,
 ): User {
-	const normalizedOAuth = rawUser ? normalizeOAuthUser(rawUser) : null;
+	const normalizedOAuth = rawUser && !streamerMode ? normalizeOAuthUser(rawUser) : null;
 
 	return new User(
 		id,
-		authStoreModel?.name || normalizedOAuth?.name || "",
-		authStoreModel?.email || normalizedOAuth?.email || "",
-		authStoreModel?.picture || normalizedOAuth?.picture || "",
+		resolveProfileName(
+			authStoreModel,
+			normalizedOAuth?.name || "",
+			streamerMode,
+		),
+		resolveProfileEmail(
+			authStoreModel,
+			normalizedOAuth?.email || "",
+			streamerMode,
+		),
+		resolveProfilePicture(
+			authStoreModel,
+			normalizedOAuth?.picture || "",
+			getFileUrl,
+			streamerMode,
+		),
 		token,
 	);
 }
@@ -178,25 +210,19 @@ export class LoginManager extends Observable<LoginManager> {
 		endpointManager: EndpointManager,
 	) {
 		super();
-		const pbLog = curryLog("[Pocketbase]", "debug");
 		this.authStore = new LocalAuthStore(`pocketbase_auth_${vaultName}`);
 		this.endpointManager = endpointManager;
-		this.pb = new PocketBase(this.endpointManager.getAuthUrl(), this.authStore);
-		this.pb.beforeSend = (url, options) => {
-			pbLog(url, options);
-			if (!this.pb.authStore.isValid && this.user) {
-				this.logout();
-			}
-			options.fetch = customFetch;
-			options.headers = Object.assign(
-				{},
-				options.headers,
-				getRelayRequestHeaders(),
-			);
-			return { url, options };
-		};
+		this.updateNetworkMetricDomains();
+		this.pb = this.createPocketBase(this.endpointManager.getAuthUrl());
 		this.refreshToken();
 		timeProvider.setInterval(() => this.refreshToken(), 86400000);
+		this.unsubscribes.push(
+			FeatureFlagManager.getInstance().on(() => {
+				if (!this.pb.authStore.isValid) return;
+				this.user = this.makeUser(this.pb.authStore);
+				this.notifyListeners();
+			}),
+		);
 		this.openSettings = openSettings;
 		if (!this.pb.authStore.isValid) {
 			this.logout();
@@ -204,11 +230,11 @@ export class LoginManager extends Observable<LoginManager> {
 		if (this.pb.authStore.model?.id) {
 			this.pb
 				.collection("users")
-				.getOne(this.pb.authStore.model.id)
+				.getOne(this.pb.authStore.model.id as string)
 				.then(() => {
 					this.getFlags();
 				})
-				.catch((response) => {
+				.catch((response: { status?: number }) => {
 					if (response.status === 404) {
 						this.logout();
 					}
@@ -217,16 +243,33 @@ export class LoginManager extends Observable<LoginManager> {
 		RelayInstances.set(this, "loginManager");
 	}
 
+	private updateNetworkMetricDomains(): void {
+		setNetworkDomainUrls({
+			apiUrl: this.endpointManager.getApiUrl(),
+			authUrl: this.endpointManager.getAuthUrl(),
+		});
+	}
+
 	refreshToken() {
 		if (this.pb.authStore.isValid) {
-			this.user = this.makeUser(this.pb.authStore);
-			this.pb
+			const pb = this.pb;
+			this.user = this.makeUser(pb.authStore);
+			pb
 				.collection("users")
 				.authRefresh()
 				.then((authData) => {
+					if (this.pb !== pb) {
+						return;
+					}
+					this.user = this.makeUser(pb.authStore);
+					this.notifyListeners();
 					const token = authData.token;
 					const [, payload] = token.split(".");
-					const decodedPayload = JSON.parse(atob(payload));
+					const decodedPayload = JSON.parse(atob(payload)) as {
+						exp: number;
+						id?: string;
+						email?: string;
+					};
 
 					const expiryDate = new Date(decodedPayload.exp * 1000);
 					const now = new Date();
@@ -239,7 +282,9 @@ export class LoginManager extends Observable<LoginManager> {
 						expiresAt: expiryDate.toLocaleString(),
 						expiresIn: `${daysUntilExpiry} days`,
 						userId: decodedPayload.id,
-						email: decodedPayload.email,
+						...(FeatureFlagManager.getInstance().getFlag("enableStreamerMode")
+							? {}
+							: { email: decodedPayload.email }),
 					});
 				})
 				.catch((reason) => {
@@ -249,21 +294,29 @@ export class LoginManager extends Observable<LoginManager> {
 	}
 
 	setup(
-		authData?: RecordAuthResponse<RecordModel> | undefined,
+		authData?: RecordAuthResponse<RecordModel>,
 		provider?: string,
 	): boolean {
 		if (!this.pb.authStore.isValid) {
 			this.notifyListeners(); // notify anyway
 			return false;
 		}
-		this.user = this.makeUser(this.pb.authStore, authData?.meta?.rawUser);
+		this.user = this.makeUser(
+			this.pb.authStore,
+			authData?.meta?.rawUser as
+				| GoogleUser
+				| GitHubUser
+				| MicrosoftUser
+				| OIDCUser
+				| undefined,
+		);
 		this.notifyListeners();
 		if (authData) {
 			this.pb
 				.collection("oauth2_response")
 				.create({
 					user: authData.record.id,
-					oauth_response: authData.meta?.rawUser,
+					oauth_response: authData.meta?.rawUser as unknown,
 				})
 				.then(() => {
 					this.notifyListeners();
@@ -273,13 +326,13 @@ export class LoginManager extends Observable<LoginManager> {
 				});
 		}
 		if (provider) {
-			this.loginSettings.set({ provider });
+			void this.loginSettings.set({ provider });
 		}
 		return true;
 	}
 
 	clearPreferredProvider() {
-		this.loginSettings.set({ provider: undefined });
+		void this.loginSettings.set({ provider: undefined });
 	}
 
 	async checkRelayHost(relay_guid: string): Promise<RequestUrlResponsePromise> {
@@ -287,10 +340,11 @@ export class LoginManager extends Observable<LoginManager> {
 			Authorization: `Bearer ${this.pb.authStore.token}`,
 			...getRelayRequestHeaders(),
 		};
-		return requestUrl({
+		return requestUrlWithMetrics({
 			url: `${this.endpointManager.getApiUrl()}/relay/${relay_guid}/check-host`,
 			method: "GET",
 			headers: headers,
+			relayNetworkDomain: "api",
 		});
 	}
 
@@ -299,15 +353,16 @@ export class LoginManager extends Observable<LoginManager> {
 			Authorization: `Bearer ${this.pb.authStore.token}`,
 			...getRelayRequestHeaders(),
 		};
-		requestUrl({
+		requestUrlWithMetrics({
 			url: `${this.endpointManager.getApiUrl()}/flags`,
 			method: "GET",
 			headers: headers,
+			relayNetworkDomain: "api",
 		})
 			.then((response) => {
 				if (response.status === 200) {
-					const serverFlags = response.json;
-					FeatureFlagManager.getInstance().applyServerFlags(serverFlags);
+					const serverFlags = response.json as ServerFlags[];
+					void FeatureFlagManager.getInstance().applyServerFlags(serverFlags);
 				}
 			})
 			.catch((reason) => {
@@ -320,13 +375,18 @@ export class LoginManager extends Observable<LoginManager> {
 			Authorization: `Bearer ${this.pb.authStore.token}`,
 			...getRelayRequestHeaders(),
 		};
-		requestUrl({
+		requestUrlWithMetrics({
 			url: `${this.endpointManager.getApiUrl()}/whoami`,
 			method: "GET",
 			headers: headers,
+			relayNetworkDomain: "api",
 		})
 			.then((response) => {
-				this.log(response.json);
+				this.log(
+					FeatureFlagManager.getInstance().getFlag("enableStreamerMode")
+						? { id: (response.json as { id?: string } | undefined)?.id }
+						: (response.json as unknown),
+				);
 			})
 			.catch((reason) => {
 				this.log(reason);
@@ -335,6 +395,10 @@ export class LoginManager extends Observable<LoginManager> {
 
 	public get loggedIn() {
 		return this.user !== undefined;
+	}
+
+	public getAccountEmailForRequest(): string {
+		return (this.pb.authStore.model?.email as string | undefined) || "";
 	}
 
 	/**
@@ -350,35 +414,45 @@ export class LoginManager extends Observable<LoginManager> {
 	async validateAndApplyEndpoints(timeoutMs?: number): Promise<{
 		success: boolean;
 		error?: string;
-		licenseInfo?: any;
+		licenseInfo?: unknown;
 	}> {
 		const result = await this.endpointManager.validateAndSetEndpoints(timeoutMs);
+		if (result.success) {
+			this.updateNetworkMetricDomains();
+		}
 		
 		if (result.success && this.endpointManager.hasValidatedEndpoints()) {
 			// Clean up old PocketBase instance before creating new one
 			this.pb.cancelAllRequests();
-			this.pb.realtime.unsubscribe();
+			void this.pb.realtime.unsubscribe();
 
 			// Recreate PocketBase instance with new auth URL
-			const pbLog = curryLog("[Pocketbase]", "debug");
-			this.pb = new PocketBase(this.endpointManager.getAuthUrl(), this.authStore);
-			this.pb.beforeSend = (url, options) => {
-				pbLog(url, options);
-				if (!this.pb.authStore.isValid && this.user) {
-					this.logout();
-				}
-				options.fetch = customFetch;
-				options.headers = Object.assign(
-					{},
-					options.headers,
-					getRelayRequestHeaders(),
-				);
-				return { url, options };
-			};
+			this.pb = this.createPocketBase(this.endpointManager.getAuthUrl());
 			this.log("Updated PocketBase instance with validated endpoints");
 		}
 		
 		return result;
+	}
+
+	private createPocketBase(authUrl: string): PocketBase {
+		const pbLog = curryLog("[Pocketbase]", "debug");
+		// Concurrent consumers must not cancel one another when the transport honors signals.
+		const pb = new PocketBase(authUrl, this.authStore).autoCancellation(false);
+		pb.beforeSend = (url, options) => {
+			pbLog(url, options);
+			if (!this.pb.authStore.isValid && this.user) {
+				this.logout();
+			}
+			options.fetch = customFetch;
+			routeRealtimeSubmit(url, options, () => pb.realtime.clientId);
+			options.headers = Object.assign(
+				{},
+				options.headers,
+				getRelayRequestHeaders(),
+			);
+			return { url, options };
+		};
+		return pb;
 	}
 
 	get hasUser() {
@@ -390,16 +464,23 @@ export class LoginManager extends Observable<LoginManager> {
 		rawUser?: GoogleUser | GitHubUser | MicrosoftUser | OIDCUser,
 	): User {
 		return createUserFromOAuth(
-			authStore.model?.id,
+			authStore.model?.id as string,
 			authStore.token,
-			authStore.model,
+			authStore.model as {
+				name?: string;
+				email?: string;
+				picture?: string;
+			},
 			rawUser,
+			(record, filename, options) =>
+				this.pb.files.getUrl(record, filename, options),
+			FeatureFlagManager.getInstance().getFlag("enableStreamerMode"),
 		);
 	}
 
 	logout() {
 		this.pb.cancelAllRequests();
-		this.pb.realtime.unsubscribe();
+		void this.pb.realtime.unsubscribe();
 		this.pb.authStore.clear();
 		this.user = undefined;
 		this.notifyListeners();
@@ -447,7 +528,7 @@ export class LoginManager extends Observable<LoginManager> {
 		if (providers) {
 			const oidcProvider = providers["oidc"];
 			if (oidcProvider?.info?.authUrl) {
-				console.log("[OIDC Provider] Creating dynamic intercept for authUrl:", oidcProvider.info.authUrl);
+				console.debug("[OIDC Provider] Creating dynamic intercept for authUrl:", oidcProvider.info.authUrl);
 				intercepts.push(createInterceptFromAuthUrl(oidcProvider.info.authUrl));
 			}
 		} else {
@@ -465,7 +546,7 @@ export class LoginManager extends Observable<LoginManager> {
 		// This method can be called to update webview intercepts with provider info
 		// Implementation depends on how the main plugin handles intercept updates
 		const newIntercepts = this.getWebviewIntercepts(providers);
-		console.log("[OIDC Provider] Updated webview intercepts:", newIntercepts.map(r => r.source));
+		console.debug("[OIDC Provider] Updated webview intercepts:", newIntercepts.map(r => r.source));
 		return newIntercepts;
 	}
 
@@ -477,7 +558,7 @@ export class LoginManager extends Observable<LoginManager> {
 		const authMethods = await this.pb
 			.collection("users")
 			.listAuthMethods({ fetch: whichFetch })
-			.catch((e) => {
+			.catch((e: { originalError?: unknown }) => {
 				throw e.originalError;
 			});
 
@@ -550,7 +631,9 @@ export class LoginManager extends Observable<LoginManager> {
 					.then((response) => {
 						if (response) {
 							this.timeProvider.clearInterval(timer);
-							return resolve(provider.login(response.code));
+							return resolve(
+								provider.login((response as unknown as { code: string }).code),
+							);
 						}
 					})
 					.catch((e) => {});
@@ -569,7 +652,7 @@ export class LoginManager extends Observable<LoginManager> {
 			// Clean up realtime subscription to prevent reconnection loops
 			// authWithOAuth2 internally subscribes to @oauth2 via SSE, and if it fails,
 			// PocketBase's realtime client will keep trying to reconnect indefinitely
-			this.pb.realtime.unsubscribe();
+			void this.pb.realtime.unsubscribe();
 			throw e;
 		}
 	}
@@ -590,12 +673,12 @@ export class LoginManager extends Observable<LoginManager> {
 
 	destroy() {
 		this.pb.cancelAllRequests();
-		this.pb.realtime.unsubscribe();
-		this.pb = null as any;
+		void this.pb.realtime.unsubscribe();
+		this.pb = null as unknown as typeof this.pb;
 		this.authStore.destroy();
-		this.authStore = null as any;
+		this.authStore = null as unknown as typeof this.authStore;
 		this.user = undefined;
-		this.openSettings = null as any;
+		this.openSettings = null as unknown as typeof this.openSettings;
 		super.destroy();
 	}
 }

@@ -1,5 +1,6 @@
 import { Workspace, WorkspaceLeaf } from "obsidian";
 import ResourceMeterContent from "../components/ResourceMeterContent.svelte";
+import { mountComponent, type MountedComponent } from "./svelteHost.svelte";
 import { flags } from "../flagManager";
 import type { SharedFolders } from "../SharedFolder";
 
@@ -11,7 +12,7 @@ import type { SharedFolders } from "../SharedFolder";
  * Reads document hibernation pressure from SharedFolders' MergeManagers on each layout change.
  */
 export class ResourceMeterMount {
-	private component: ResourceMeterContent | null = null;
+	private component: MountedComponent | null = null;
 	private containerEl: HTMLElement | null = null;
 	private workspace: Workspace;
 	private sharedFolders: SharedFolders;
@@ -65,7 +66,7 @@ export class ResourceMeterMount {
 			const stats = folder.mergeManager.getWakeQueueStats();
 			folders.push({ name: folder.name, ...stats });
 		});
-		this.component?.$set({ folders });
+		this.component?.set({ folders });
 	}
 
 	private mount(): void {
@@ -79,11 +80,12 @@ export class ResourceMeterMount {
 			.querySelectorAll(".system3-resource-meter")
 			.forEach((el) => el.remove());
 
-		this.containerEl = target.ownerDocument.createElement("span");
-		this.containerEl.classList.add("clickable-icon", "system3-resource-meter");
+		this.containerEl = target.createSpan({
+			cls: ["clickable-icon", "system3-resource-meter"],
+		});
 		target.insertBefore(this.containerEl, target.firstChild);
 
-		this.component = new ResourceMeterContent({
+		this.component = mountComponent(ResourceMeterContent, {
 			target: this.containerEl,
 			props: {
 				label: "Hibernation stats",
@@ -93,7 +95,7 @@ export class ResourceMeterMount {
 	}
 
 	private unmount(): void {
-		this.component?.$destroy();
+		this.component?.destroy();
 		this.component = null;
 		this.containerEl?.remove();
 		this.containerEl = null;
@@ -122,7 +124,7 @@ export class ResourceMeterMount {
 		this.offLayoutChange?.();
 		this.offLayoutChange = null;
 		this.unmount();
-		this.workspace = null as any;
-		this.sharedFolders = null as any;
+		this.workspace = null as unknown as typeof this.workspace;
+		this.sharedFolders = null as unknown as typeof this.sharedFolders;
 	}
 }

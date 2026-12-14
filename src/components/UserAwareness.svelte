@@ -1,6 +1,6 @@
 <script lang="ts">
 	import Avatar from "./Avatar.svelte";
-	import { onDestroy, onMount } from "svelte";
+	import { onDestroy } from "svelte";
 	import type { Awareness } from "y-protocols/awareness.js";
 	import type { RelayUser } from "../Relay";
 	import { derived, writable } from "svelte/store";
@@ -11,11 +11,15 @@
 		toggleUserAttributionForUser,
 		type AttributionFilter,
 	} from "../y-codemirror.next/UserAttributionPlugin";
+	import { flags } from "../flagManager";
+	import { ANONYMOUS_PROFILE_NAME } from "../User";
 
+	import { ownerDoc } from "./ownerWindow";
 	export let awareness: Awareness;
 	export let relayUsers: any;
 	export let vertical = false;
 	export let getEditor: (() => unknown) | undefined = undefined;
+	export let locateUser: ((userId: string) => boolean) | undefined = undefined;
 
 	const filterStore = writable<AttributionFilter>(null);
 	$: attributionAvailable = !!getEditor;
@@ -81,8 +85,30 @@
 			cleanupFunction();
 		}
 
-		const handleChange = () => {
-			awarenessUpdate.update((n) => n + 1);
+		// Cursor, selection, and viewport fields change many times a second;
+		// the stack only cares who is present and how they present themselves.
+		const profiles = new Map<number, string>();
+		const handleChange = ({
+			added,
+			updated,
+			removed,
+		}: {
+			added: number[];
+			updated: number[];
+			removed: number[];
+		}) => {
+			let relevant = added.length > 0 || removed.length > 0;
+			for (const clientId of removed) profiles.delete(clientId);
+			for (const clientId of [...added, ...updated]) {
+				const profile = JSON.stringify(
+					awareness.getStates().get(clientId)?.user ?? null,
+				);
+				if (profiles.get(clientId) !== profile) {
+					profiles.set(clientId, profile);
+					relevant = true;
+				}
+			}
+			if (relevant) awarenessUpdate.update((n) => n + 1);
 		};
 
 		awareness.on("change", handleChange);
@@ -108,12 +134,15 @@
 			states.forEach((state, clientId) => {
 				// Include all users (both local and remote)
 				const user = state.user;
-				if (user && user.name && user.id) {
+				if (user && user.id) {
 					// Try to look up the full RelayUser from the users store
 					const relayUser = $relayUsers.get(user.id);
+					const awarenessName = flags().enableStreamerMode
+						? ANONYMOUS_PROFILE_NAME
+						: user.name || ANONYMOUS_PROFILE_NAME;
 
 					users.push({
-						name: user.name,
+						name: relayUser?.name || awarenessName,
 						id: user.id,
 						color: user.color || "#30bced",
 						colorLight: user.colorLight || user.color + "33" || "#30bced33",
@@ -179,6 +208,29 @@
 		if (showPopover) refreshFilter();
 	}
 
+	function isLocalUser(userId: string): boolean {
+		return awareness?.getLocalState()?.user?.id === userId;
+	}
+
+	/** A peer's avatar goes to where they are; anything else opens the list. */
+	function onAvatarClick(event: Event, userId: string) {
+		// The click stops here only when it took the viewer somewhere;
+		// otherwise it reaches the stack and opens the list as always.
+		if (locateUser && !isLocalUser(userId) && locateUser(userId)) {
+			event.stopPropagation();
+		}
+	}
+
+	function onUserRowClick(userId: string) {
+		if (attributionAvailable) {
+			onToggleUser(userId);
+			return;
+		}
+		if (locateUser && !isLocalUser(userId)) {
+			if (locateUser(userId)) showPopover = false;
+		}
+	}
+
 	function handleClickOutside(event: MouseEvent) {
 		if (popoverElement && !popoverElement.contains(event.target as Node)) {
 			showPopover = false;
@@ -196,24 +248,34 @@
 					: "-1.8em";
 	}
 
-	onMount(() => {
-		document.addEventListener("click", handleClickOutside);
-		return () => {
-			document.removeEventListener("click", handleClickOutside);
+	// An outside click closes the popover, so the listener belongs to the
+	// document the popover is mounted in. As an action its lifetime is the
+	// element's, and it detaches from the document it attached to.
+	function closeOnClickOutside(node: HTMLElement) {
+		const doc = ownerDoc(node);
+		doc.addEventListener("click", handleClickOutside);
+		return {
+			destroy() {
+				doc.removeEventListener("click", handleClickOutside);
+			},
 		};
-	});
+	}
 
 	// Cleanup on component destroy
 	onDestroy(() => {
 		if (cleanupFunction) {
 			cleanupFunction();
 		}
-		document.removeEventListener("click", handleClickOutside);
 	});
 </script>
 
 {#if $allUsers.length > 0}
-	<div class="user-awareness" class:vertical bind:this={popoverElement}>
+	<div
+		class="user-awareness"
+		class:vertical
+		bind:this={popoverElement}
+		use:closeOnClickOutside
+	>
 		<!-- Stacked avatars -->
 		<div
 			class="avatar-stack"
@@ -227,10 +289,17 @@
 			{#each $displayUsers as user, index (user.id)}
 				<div
 					class="stacked-avatar"
+					class:locatable={!!locateUser && !isLocalUser(user.id)}
 					style="z-index: {10 - index}; {vertical ? 'margin-top' : 'margin-left'}: {getAvatarSpacing(
 						index,
 					)}; transition: all 0.2s ease;"
-					aria-label={user.name}
+					aria-label={locateUser && !isLocalUser(user.id)
+						? `Go to ${user.name}`
+						: user.name}
+					on:click={(e) => onAvatarClick(e, user.id)}
+					on:keydown={(e) => e.key === "Enter" && onAvatarClick(e, user.id)}
+					role="button"
+					tabindex="-1"
 				>
 					{#if user.relayUser}
 						<div class="avatar-with-border" style="border-color: {user.color};">
@@ -289,7 +358,8 @@
 							type="button"
 							class="user-item"
 							class:current-user={index === 0}
-							class:clickable={attributionAvailable}
+							class:clickable={attributionAvailable ||
+								(!!locateUser && !isLocalUser(user.id))}
 							class:attribution-on={attributionAvailable &&
 								attributionIsOn($filterStore) &&
 								included}
@@ -300,13 +370,16 @@
 							attributionIsOn($filterStore)
 								? included
 								: undefined}
-							disabled={!attributionAvailable}
-							on:click={() => onToggleUser(user.id)}
+							disabled={!attributionAvailable &&
+								!(locateUser && !isLocalUser(user.id))}
+							on:click={() => onUserRowClick(user.id)}
 							title={attributionAvailable
 								? included
 									? `Hide ${user.name}'s highlights`
 									: `Highlight ${user.name}'s writing`
-								: undefined}
+								: locateUser && !isLocalUser(user.id)
+									? `Go to ${user.name}`
+									: undefined}
 						>
 							{#if user.relayUser}
 								<div
@@ -365,6 +438,18 @@
 		z-index: 10;
 	}
 
+	/* On narrow panes the note heading needs the full content width. Let the
+	 * markdown facepile occupy its own row instead of covering the first line. */
+	@media (max-width: 480px) {
+		:global(.user-awareness-container--markdown) {
+			position: relative;
+			top: auto;
+			right: auto;
+			width: 100%;
+			justify-content: flex-end;
+		}
+	}
+
 	.user-awareness {
 		position: relative;
 		display: flex;
@@ -382,6 +467,10 @@
 
 	.user-awareness.vertical .avatar-stack {
 		flex-direction: column;
+	}
+
+	.stacked-avatar.locatable {
+		cursor: pointer;
 	}
 
 	.stacked-avatar {
@@ -441,8 +530,8 @@
 		border: 1px solid var(--background-modifier-border);
 		border-radius: 8px;
 		box-shadow: var(--shadow-s);
-		min-width: 200px;
-		max-width: 300px;
+		min-width: min(200px, calc(100vw - 24px));
+		max-width: min(300px, calc(100vw - 24px));
 		z-index: 1000;
 	}
 

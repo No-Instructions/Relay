@@ -4,8 +4,9 @@ import {
 	type FolderSyncSnapshot,
 } from "../BackgroundSyncProgress";
 import type { SharedFolder } from "../SharedFolder";
-import { formatUserFacingError } from "../UserFacingError";
-import type { StatePath, SyncStatus, SyncStatusType } from "../merge-hsm/types";
+import { formatErrorText, formatUserFacingError } from "../UserFacingError";
+import type { SyncStatus } from "../merge-hsm/types";
+import type { MergeHSM } from "src/merge-hsm/MergeHSM";
 
 export type FileSyncUiStatus = "synced" | "syncing" | "conflict" | "error";
 export type ActionableCategory = "conflict" | "error";
@@ -61,7 +62,7 @@ export interface FolderSyncStatusModel {
 }
 
 interface DeriveFileSyncStatusInput {
-	statePath?: StatePath | string;
+	statePath?: string;
 	syncStatus?: Pick<SyncStatus, "status"> | null;
 	hasConflictData?: boolean;
 	errorMessage?: string | null;
@@ -162,15 +163,14 @@ export function buildFolderSyncStatusModel(
 	const actionableFiles: ActionableSyncFile[] = [];
 
 	for (const [guid, file] of sharedFolder.files) {
-		const doc = file as any;
-		const hsm = doc.hsm;
-		const statePath = hsm?.statePath as StatePath | undefined;
-		const syncStatus = hsm?.getSyncStatus?.() as SyncStatus | undefined;
+		const hsm = (file as { hsm?: MergeHSM | null }).hsm;
+		const statePath = hsm?.statePath;
+		const syncStatus = hsm?.getSyncStatus();
 		const derived = deriveFileSyncStatus({
 			statePath,
 			syncStatus,
 			hasConflictData:
-				typeof hsm?.getConflictData === "function" && !!hsm.getConflictData(),
+				typeof hsm?.getConflict === "function" && !!hsm.getConflict(),
 			errorMessage: getHsmErrorMessage(hsm),
 			queueItem:
 				queue.itemsByGuid.get(guid) ??
@@ -204,7 +204,8 @@ export function buildFolderSyncStatusModel(
 			guid: failure.guid,
 			path: failure.path,
 			category: "error",
-			label: formatUserFacingError(failure.message),
+			// BackgroundSync already extracted the display message from the error.
+			label: formatErrorText(failure.message),
 			source: "backgroundSync",
 		});
 	}
@@ -281,7 +282,7 @@ export function shouldShowRecentActivity(status: string, author: string): boolea
 }
 
 export function normalizeActivityStatus(status: string): FileSyncUiStatus {
-	switch (status as SyncStatusType | string) {
+	switch (status) {
 		case "conflict":
 			return "conflict";
 		case "error":
@@ -337,8 +338,10 @@ function queueActiveLabel(kind: QueueWorkKind): string {
 	return kind === "download" ? "Downloading" : "Syncing";
 }
 
-function getHsmErrorMessage(hsm: any): string | null {
-	const error = hsm?.state?.error;
+function getHsmErrorMessage(hsm: MergeHSM | null | undefined): string | null {
+	const error = (
+		hsm as unknown as { state?: { error?: unknown } } | null | undefined
+	)?.state?.error;
 	if (!error) return null;
 	return formatUserFacingError(error, "Unable to continue sync");
 }
@@ -346,18 +349,18 @@ function getHsmErrorMessage(hsm: any): string | null {
 function getBackgroundSyncFailures(
 	sharedFolder: SharedFolder,
 ): BackgroundSyncFailure[] {
-	const getFailures = sharedFolder.backgroundSync.getFailures;
-	if (typeof getFailures !== "function") return [];
-	return getFailures.call(sharedFolder.backgroundSync, sharedFolder);
+	const { backgroundSync } = sharedFolder;
+	if (typeof backgroundSync.getFailures !== "function") return [];
+	return backgroundSync.getFailures(sharedFolder);
 }
 
 function getFolderSyncSnapshot(
 	sharedFolder: SharedFolder,
 	queue: FolderQueueSnapshot,
 ): FolderSyncSnapshot {
-	const getSnapshot = sharedFolder.backgroundSync.getFolderSyncSnapshot;
-	if (typeof getSnapshot === "function") {
-		return getSnapshot.call(sharedFolder.backgroundSync, sharedFolder);
+	const { backgroundSync } = sharedFolder;
+	if (typeof backgroundSync.getFolderSyncSnapshot === "function") {
+		return backgroundSync.getFolderSyncSnapshot(sharedFolder);
 	}
 	return buildFolderSyncSnapshot({
 		group: null,

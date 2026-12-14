@@ -8,8 +8,8 @@ import {
 } from "@codemirror/view";
 import { WidgetType } from "@codemirror/view";
 import { curryLog } from "src/debug";
-import type { App, CachedMetadata, TFile } from "obsidian";
-import { Document, isDocument } from "../Document";
+import { setIcon, type App, type CachedMetadata, type TFile } from "obsidian";
+import { isDocument, type Document } from "../Document";
 import {
 	getApp,
 	getSharedFolders,
@@ -23,10 +23,9 @@ export const invalidLinkSyncAnnotation = Annotation.define();
 
 class FileWarningWidget extends WidgetType {
 	toDOM(view: EditorView) {
-		const span = view.dom.ownerDocument.createElement("span");
+		const span = createSpan();
 		span.addClass("invalid-link");
-		span.innerHTML =
-			'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-file-warning"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>';
+		setIcon(span, "file-warning");
 		span.title =
 			"This link points outside the shared folder and may not be accessible to other users.";
 		return span;
@@ -46,7 +45,6 @@ export class InvalidLinkPluginValue {
 	app?: App;
 	metadata: Map<number, CacheLink>;
 	editor: EditorView;
-	// eslint-disable-next-line -- Relay document model, not DOM global.
 	document?: Document;
 	decorationAnchors: number[];
 	decorations: DecorationSet;
@@ -92,9 +90,8 @@ export class InvalidLinkPluginValue {
 		const folder = sharedFolders.lookup(file.path);
 		if (!folder) return undefined;
 		try {
-			const doc = folder.proxy.getDoc(file.path);
-			if (!isDocument(doc)) return undefined;
-			return doc;
+			const doc = folder.getFile(file);
+			return isDocument(doc) ? doc : undefined;
 		} catch {
 			return undefined;
 		}
@@ -197,7 +194,8 @@ export class InvalidLinkPluginValue {
 					0,
 					view.state.doc.length,
 					(from: number, to: number, deco: Decoration) => {
-						const classes = deco.spec?.class || "";
+						const spec = deco.spec as { class?: string } | undefined;
+						const classes = spec?.class ?? "";
 						const linkEnd = classes.contains("cm-formatting-link-end");
 						if (linkEnd) {
 							links.push({
@@ -218,7 +216,7 @@ export class InvalidLinkPluginValue {
 		if (!this.document || !this.app) return;
 		if (!this.document.sharedFolder) return;
 		if (!this.document.tfile) return;
-		const cacheLinks = new Map();
+		const cacheLinks = new Map<number, CacheLink>();
 		for (const link of cache?.links || []) {
 			const linkedFile = this.app.metadataCache.getFirstLinkpathDest(
 				link.link,
@@ -265,7 +263,7 @@ export class InvalidLinkPluginValue {
 					link: cacheLink.link,
 					original: cacheLink.original,
 				});
-			} catch (e) {
+			} catch {
 				this.metadata.delete(cacheFrom);
 			}
 		}
@@ -353,9 +351,13 @@ export class InvalidLinkPluginValue {
 		this.unsubscribeMetadata();
 		this.metadataBridge = undefined;
 		this.document = undefined;
+		this.app = undefined;
+		this.decorations = Decoration.none;
+		this.decorationAnchors = [];
 		this.metadata.clear();
-		this.metadata = null as any;
-		this.editor = null as any;
+		this.metadata = null as unknown as typeof this.metadata;
+		this.cb = null as unknown as typeof this.cb;
+		this.editor = null as unknown as typeof this.editor;
 	}
 }
 

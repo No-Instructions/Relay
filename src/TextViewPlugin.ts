@@ -1,12 +1,13 @@
 import { MarkdownView, type TextFileView } from "obsidian";
 import { getPatcher } from "./Patcher";
 import { HasLogging } from "src/debug";
-import { Document } from "./Document";
+import { Document, isDocument } from "./Document";
 import { ViewHookPlugin } from "./plugins/ViewHookPlugin";
 
 import { isLive, type LiveView } from "./LiveViews";
 import { YText, YTextEvent, Transaction } from "yjs/dist/src/internals";
 import { trackPromise } from "./trackPromise";
+import type { TFile } from "obsidian";
 
 export class TextFileViewPlugin extends HasLogging {
 	view: LiveView<TextFileView>;
@@ -16,6 +17,9 @@ export class TextFileViewPlugin extends HasLogging {
 	unsubscribes: Array<() => void>;
 	private destroyed = false;
 	private saving = false;
+	private adoptedText: string | undefined;
+	private adoptedDocument: Document | undefined;
+	private adoptedFile: TFile | undefined;
 	viewHookPlugin?: ViewHookPlugin;
 
 	getDocument(): Document | undefined {
@@ -34,14 +38,19 @@ export class TextFileViewPlugin extends HasLogging {
 			);
 			if (folder) {
 				try {
-					const newDoc = folder.proxy.getDoc(file.path);
-					this.warn("[TextViewPlugin] getDocument() found:", {
-						newDocPath: newDoc.path,
-						newDocGuid: newDoc.guid,
-						newDocTFile: newDoc._tfile?.path,
+					const newDoc = folder.getFile(file);
+					if (isDocument(newDoc)) {
+						this.warn("[TextViewPlugin] getDocument() found:", {
+							newDocPath: newDoc.path,
+							newDocGuid: newDoc.guid,
+							newDocTFile: newDoc._tfile?.path,
+						});
+						this.doc = newDoc;
+						return this.doc;
+					}
+					this.warn("[TextViewPlugin] getDocument(): no shared document", {
+						filePath: file.path,
 					});
-					this.doc = newDoc;
-					return this.doc;
 				} catch (error) {
 					this.warn("[TextViewPlugin] getDocument() failed:", {
 						filePath: file.path,
@@ -106,6 +115,78 @@ export class TextFileViewPlugin extends HasLogging {
 		}
 	}
 
+	private syncAdoptedContext(): void {
+		const file = this.view.view.file ?? undefined;
+		if (this.adoptedDocument === this.doc && this.adoptedFile === file) return;
+		this.adoptedDocument = this.doc;
+		this.adoptedFile = file;
+		this.adoptedText = undefined;
+	}
+
+	private forgetAdoptedText(): void {
+		this.syncAdoptedContext();
+		this.adoptedText = undefined;
+	}
+
+	private hasAdoptedText(data: string): boolean {
+		this.syncAdoptedContext();
+		return this.adoptedText === data;
+	}
+
+	private markAdoptedText(data: string): void {
+		this.syncAdoptedContext();
+		this.adoptedText = data;
+	}
+
+	/**
+	 * Push document content into the view. Conforming TextFileViews accept
+	 * setViewData, but the kanban view only rerenders from its own state
+	 * store — its setViewData leaves the rendered board (and getViewData)
+	 * stale, which also poisons the next save's diff. When the view does
+	 * not accept the data, set the raw view data and refresh the board
+	 * through the kanban state manager for the file.
+	 */
+	private applyDataToView(data: string): boolean {
+		const view = this.view.view;
+		if (!this.view.tracking) this.forgetAdoptedText();
+		if (this.hasAdoptedText(data)) {
+			this.debug("view already adopted text; suppressing exact echo");
+			return false;
+		}
+		this.saving = true;
+		try {
+			view.setViewData(data, false);
+			if (view.getViewData() !== data) {
+				(view as { data?: string }).data = data;
+				const file = view.file;
+				const kanban = (view.app as unknown as {
+					plugins?: {
+						plugins?: Record<
+							string,
+							{ stateManagers?: Map<TFile, { forceRefresh?: () => void }> } | undefined
+						>;
+					};
+				} | undefined)?.plugins?.plugins?.["obsidian-kanban"];
+				const stateManagers = kanban?.stateManagers;
+				if (stateManagers && file) {
+					for (const [smFile, sm] of stateManagers) {
+						if (smFile === file || smFile?.path === file.path) {
+							try {
+								sm.forceRefresh!();
+							} catch (e) {
+								this.warn("kanban state refresh failed", e);
+							}
+						}
+					}
+				}
+			}
+			if (view.getViewData() === data) this.markAdoptedText(data);
+		} finally {
+			this.saving = false;
+		}
+		return true;
+	}
+
 	async resync() {
 		if (
 			isLive(this.view) &&
@@ -129,6 +210,7 @@ export class TextFileViewPlugin extends HasLogging {
 			const docText = this.doc.localText;
 			if (docText === this.view.view.getViewData()) {
 				// Document and view content already match - set tracking immediately
+				this.markAdoptedText(docText);
 				this.view.tracking = true;
 				this.warn("resync() - content matches, setting tracking=true");
 				return;
@@ -153,9 +235,9 @@ export class TextFileViewPlugin extends HasLogging {
 			const hasConflict = this.doc.hasHSMConflict();
 			if (hasConflict && this.view) {
 				this.warn("Document has HSM conflict - showing merge banner");
-				this.view.checkStale(); // This will show the merge banner via HSM
+				void this.view.checkStale(); // This will show the merge banner via HSM
 			} else {
-				// Document is authoritative, force view to match CRDT state (like getKeyFrame in LiveEditPlugin)
+				// The document is authoritative, so force the view to match its CRDT state.
 				this.warn("Document is authoritative - syncing view to CRDT state");
 				await this.syncViewToCRDT();
 			}
@@ -163,7 +245,7 @@ export class TextFileViewPlugin extends HasLogging {
 	}
 
 	async syncViewToCRDT() {
-		// Force view to match CRDT state (equivalent to getKeyFrame in LiveEditPlugin)
+		// Force the view to match the authoritative CRDT state.
 		if (
 			isLive(this.view) &&
 			!this.destroyed &&
@@ -171,13 +253,9 @@ export class TextFileViewPlugin extends HasLogging {
 			this.view.view.file
 		) {
 			this.warn("Syncing view to CRDT - setViewData");
-			this.saving = true;
-			try {
-				this.view.view.setViewData(this.doc.localText, false);
-			} finally {
-				this.saving = false;
+			if (this.applyDataToView(this.doc.localText)) {
+				this.requestNativeViewSave();
 			}
-			this.requestNativeViewSave();
 			this.view.tracking = true;
 		}
 	}
@@ -203,66 +281,83 @@ export class TextFileViewPlugin extends HasLogging {
 			this.view.document.path,
 		);
 
-		// eslint-disable-next-line
-		const that = this;
+		const owner = () => this;
 
 		this.unsubscribes.push(
 			getPatcher().patch(this.view.view, {
-				setViewData(old: any) {
-					return function (this: any, data: string, clear: boolean) {
-						that.warn("instance hook: setViewData", this.getViewType());
+				setViewData(old: (...args: unknown[]) => unknown) {
+					return function (
+						this: { getViewType(): string },
+						data: string,
+						clear: boolean,
+					) {
+						const plugin = owner();
+						plugin.warn("instance hook: setViewData", this.getViewType());
 
 						// Don't process if file isn't loaded yet
-						if (!that.view.view.file) {
-							that.warn(
+						if (!plugin.view.view.file) {
+							plugin.warn(
 								"setViewData called before file loaded, deferring to original",
 							);
 							return old.call(this, data, clear);
 						}
 
+						if (!plugin.view.tracking || clear) {
+							plugin.forgetAdoptedText();
+						} else if (plugin.hasAdoptedText(data)) {
+							plugin.debug("suppressing exact non-clear view-data echo");
+							return;
+						}
+
 						if (clear) {
 							if (
-								isLive(that.view) &&
-								that.doc &&
-								that.view.view.file === that.doc.tfile
+								isLive(plugin.view) &&
+								plugin.doc &&
+								plugin.view.view.file === plugin.doc.tfile
 							) {
-								if (that.doc.localText === data) {
-									that.view.tracking = true;
+								if (plugin.doc.localText === data) {
+									plugin.view.tracking = true;
 								}
 							}
 						}
 
 						const result = old.call(this, data, clear);
+						if (plugin.view.view.getViewData() === data) {
+							plugin.markAdoptedText(data);
+						}
 
 						// Call resync AFTER original setViewData succeeds
 						if (clear) {
-							that.resync();
+							void plugin.resync();
 						}
 
 						return result;
 					};
 				},
-				requestSave(old: any) {
-					return function (this: any) {
-						that.warn("instance hook: requestSave called", this.getViewType());
-						if (isLive(that.view) && !that.saving && that.doc) {
-							if (that.view.tracking && !that.saving) {
-								that.warn("tracking - applying diff");
-								const hsm = that.doc.hsm;
-								const docText = that.view.view.getViewData();
+				requestSave(old: (...args: unknown[]) => unknown) {
+					return function (this: { getViewType(): string }) {
+						const plugin = owner();
+						plugin.warn("instance hook: requestSave called", this.getViewType());
+						if (isLive(plugin.view) && !plugin.saving && plugin.doc) {
+							if (plugin.view.tracking && !plugin.saving) {
+								plugin.warn("tracking - applying diff");
+								const hsm = plugin.doc.hsm;
+								const docText = plugin.view.view.getViewData();
 								if (!hsm) {
 									throw new Error("TextFileViewPlugin requestSave: no HSM");
 								}
 								hsm.send({
 									type: "CM6_CHANGE",
-									changes: hsm.computeDiffChanges(that.doc.localText, docText),
+									changes: hsm.computeDiffChanges(plugin.doc.localText, docText),
 									docText,
 									userEvent: "set",
 								});
+								plugin.markAdoptedText(docText);
 								return old.call(this);
 							} else {
-								that.warn("not tracking - resync");
-								that.resync();
+								plugin.forgetAdoptedText();
+								plugin.warn("not tracking - resync");
+								void plugin.resync();
 							}
 						}
 						return old.call(this);
@@ -295,21 +390,17 @@ export class TextFileViewPlugin extends HasLogging {
 				}
 				if (!this.view.tracking) {
 					this.warn("resync from update, not tracking");
-					this.resync();
+					void this.resync();
 				}
 				this.warn("setting view data");
-				this.saving = true;
-				try {
-					this.view.view.setViewData(this.doc.localText, false);
-				} finally {
-					this.saving = false;
+				if (this.applyDataToView(this.doc.localText)) {
+					this.requestNativeViewSave();
 				}
-				this.requestNativeViewSave();
 				this.view.tracking = true;
 			}
-			};
+		};
 
-		this.resync();
+		void this.resync();
 
 		// Use the dynamically retrieved document for ytext
 		this.doc = this.getDocument();
@@ -337,13 +428,16 @@ export class TextFileViewPlugin extends HasLogging {
 		}
 		this.unsubscribes.forEach((unsubscribe) => unsubscribe());
 		this.unsubscribes.length = 0;
+		this.adoptedText = undefined;
+		this.adoptedDocument = undefined;
+		this.adoptedFile = undefined;
 
 		// Clean up ViewHookPlugin
 		this.viewHookPlugin?.destroy();
 
-		this.observer = null as any;
-		this._ytext = null as any;
-		this.view = null as any;
-		this.doc = null as any;
+		this.observer = null as unknown as typeof this.observer;
+		this._ytext = null as unknown as typeof this._ytext;
+		this.view = null as unknown as typeof this.view;
+		this.doc = null as unknown as typeof this.doc;
 	}
 }

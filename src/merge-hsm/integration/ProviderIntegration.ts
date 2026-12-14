@@ -10,9 +10,37 @@
 import * as Y from 'yjs';
 import type { MergeHSM } from '../MergeHSM';
 import { curryLog } from '../../debug';
-import { snapshotFromDoc } from '../state-vectors';
+import { isEmptyDoc, snapshotFromDoc } from '../snapshots';
 
 const providerError = curryLog("[ProviderIntegration]", "error");
+const providerWarn = curryLog("[ProviderIntegration]", "warn");
+
+/**
+ * Normalize a provider connection-error payload into an Error.
+ *
+ * Providers emit this event with whatever the transport produced: an Error
+ * (or arbitrary thrown value) from a failed reconnect hook, or a WebSocket
+ * error Event, which carries no failure detail beyond its type. Diagnostics
+ * need a real Error either way.
+ */
+export function normalizeConnectionError(raw: unknown): Error {
+  if (raw instanceof Error) {
+    return raw;
+  }
+  if (raw && typeof raw === 'object') {
+    const shape = raw as { error?: unknown; message?: unknown; type?: unknown };
+    if (shape.error instanceof Error) {
+      return shape.error;
+    }
+    if (typeof shape.message === 'string' && shape.message.length > 0) {
+      return new Error(shape.message);
+    }
+    if (typeof shape.type === 'string') {
+      return new Error(`connection error ('${shape.type}' event)`);
+    }
+  }
+  return new Error(`connection error: ${String(raw)}`);
+}
 
 // =============================================================================
 // Provider Interface
@@ -25,7 +53,7 @@ const providerError = curryLog("[ProviderIntegration]", "error");
 export interface YjsProvider {
   on(event: 'sync', callback: (synced?: boolean) => void): void;
   on(event: 'connection-close' | 'disconnect', callback: () => void): void;
-  on(event: 'connection-error', callback: (error: Error) => void): void;
+  on(event: 'connection-error', callback: (error: unknown) => void): void;
   off(event: string, callback: (...args: unknown[]) => void): void;
   connect(): void;
   disconnect(): void;
@@ -53,7 +81,7 @@ export class ProviderIntegration {
   // Bound event handlers for cleanup
   private onSync: (synced?: boolean) => void;
   private onDisconnect: () => void;
-  private onError: (error: Error) => void;
+  private onError: (error: unknown) => void;
   private onRemoteUpdate: (update: Uint8Array, origin: unknown) => void;
 
   constructor(
@@ -83,12 +111,25 @@ export class ProviderIntegration {
 
     // Send initial state if already connected/synced
     // (in case ProviderIntegration is created after provider is already connected)
-    if (provider.connectionState?.status === 'connected') {
-      hsm.send({ type: 'CONNECTED' });
+    this.resampleConnectionState();
+  }
+
+  /**
+   * Re-send connection and sync state read from the provider's current level.
+   *
+   * The HSM's sync gate is edge-triggered and can be cleared while the
+   * provider stays connected and synced (e.g. when a lock is acquired). A
+   * genuinely synced provider fires no new 'sync' event afterwards, so a
+   * caller that reuses this integration instead of constructing a fresh one
+   * must re-sample the provider to restore the gate.
+   */
+  resampleConnectionState(): void {
+    if (this.provider.connectionState?.status === 'connected') {
+      this.hsm.send({ type: 'CONNECTED' });
     }
-    if (provider.synced && this.isProviderConnected()) {
+    if (this.provider.synced && this.isProviderConnected()) {
       this.options.onSyncedRemoteHead?.(snapshotFromDoc(this.remoteDoc).snapshot);
-      hsm.send({ type: 'PROVIDER_SYNCED' });
+      this.hsm.send({ type: 'PROVIDER_SYNCED' });
     }
   }
 
@@ -96,19 +137,18 @@ export class ProviderIntegration {
    * Handle provider sync event (initial sync complete).
    *
    * Asserts that the provider actually delivered data into remoteDoc.
-   * If remoteDoc's state vector is empty after sync, the provider lied
-   * about being synced (BUG-123).
+   * If remoteDoc holds no ops after sync, the provider lied about being
+   * synced.
    */
   private handleSync(synced?: boolean): void {
     if (synced === false) return;
     if (!this.isProviderConnected()) return;
 
-    const sv = Y.encodeStateVector(this.remoteDoc);
-    if (sv.length <= 1) {
-      // State vector is empty — no ops were delivered.
+    if (isEmptyDoc(this.remoteDoc)) {
+      // No ops were delivered.
       // This should not happen if the provider truly synced.
       providerError(
-        'PROVIDER_SYNCED fired but remoteDoc state vector is empty. ' +
+        'PROVIDER_SYNCED fired but remoteDoc holds no ops. ' +
         'The provider reported sync before delivering document data.'
       );
     }
@@ -130,10 +170,21 @@ export class ProviderIntegration {
   }
 
   /**
-   * Handle provider error event.
+   * Handle provider connection-error event.
+   *
+   * A connection error is connectivity loss, not a machine fault: in active
+   * mode the HSM goes offline exactly as it does for connection-close, and in
+   * idle mode the machine is left alone — reconnection and retry belong to
+   * the background sync layer there. The payload is normalized because the
+   * provider forwards whatever the transport produced.
    */
-  private handleError(error: Error): void {
-    this.hsm.send({ type: 'ERROR', error });
+  private handleError(raw: unknown): void {
+    const error = normalizeConnectionError(raw);
+    const mode = this.hsm.isActive() ? 'active' : 'idle';
+    providerWarn(`connection error (${mode}): ${error.message}`);
+    if (this.hsm.isActive()) {
+      this.hsm.send({ type: 'DISCONNECTED' });
+    }
   }
 
   /**
@@ -181,8 +232,8 @@ export class ProviderIntegration {
   destroy(): void {
     // Unsubscribe from provider events
     this.provider.off('sync', this.onSync as (...args: unknown[]) => void);
-    this.provider.off('connection-close', this.onDisconnect as (...args: unknown[]) => void);
-    this.provider.off('connection-error', this.onError as (...args: unknown[]) => void);
+    this.provider.off('connection-close', this.onDisconnect);
+    this.provider.off('connection-error', this.onError);
 
     // Unobserve remoteDoc
     this.remoteDoc.off('update', this.onRemoteUpdate);

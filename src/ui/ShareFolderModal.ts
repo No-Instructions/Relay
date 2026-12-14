@@ -1,11 +1,12 @@
 import { App, Modal } from "obsidian";
 import type { Relay } from "src/Relay";
 import type { SharedFolder, SharedFolders } from "src/SharedFolder";
-import type { RelayManager } from "src/RelayManager";
+import type { FolderRoleGrant, RelayManager } from "src/RelayManager";
 import ShareFolderModalContent from "../components/ShareFolderModalContent.svelte";
+import { mountComponent, type MountedComponent } from "./svelteHost.svelte";
 
 export class ShareFolderModal extends Modal {
-	private component?: ShareFolderModalContent;
+	private component?: MountedComponent;
 
 	constructor(
 		app: App,
@@ -16,7 +17,7 @@ export class ShareFolderModal extends Modal {
 			folderPath: string,
 			folderName: string,
 			isPrivate: boolean,
-			userIds: string[],
+			grants: FolderRoleGrant[],
 		) => Promise<SharedFolder>,
 	) {
 		super(app);
@@ -26,7 +27,7 @@ export class ShareFolderModal extends Modal {
 		const { contentEl } = this;
 		this.setTitle("Share local folder");
 
-		this.component = new ShareFolderModalContent({
+		this.component = mountComponent(ShareFolderModalContent, {
 			target: contentEl,
 			props: {
 				app: this.app,
@@ -38,13 +39,13 @@ export class ShareFolderModal extends Modal {
 					folderPath: string,
 					folderName: string,
 					isPrivate: boolean,
-					userIds: string[],
+					grants: FolderRoleGrant[],
 				) => {
 					const result = await this.onConfirm(
 						folderPath,
 						folderName,
 						isPrivate,
-						userIds,
+						grants,
 					);
 					this.close();
 					return result;
@@ -56,13 +57,13 @@ export class ShareFolderModal extends Modal {
 	onClose() {
 		const { contentEl } = this;
 		contentEl.empty();
-		this.component?.$destroy();
+		this.component?.destroy();
 	}
 
 	destroy() {
-		this.relay = null as any;
-		this.sharedFolders = null as any;
-		this.relayManager = null as any;
-		this.onConfirm = null as any;
+		this.relay = null as unknown as typeof this.relay;
+		this.sharedFolders = null as unknown as typeof this.sharedFolders;
+		this.relayManager = null as unknown as typeof this.relayManager;
+		this.onConfirm = null as unknown as typeof this.onConfirm;
 	}
 }

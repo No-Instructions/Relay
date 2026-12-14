@@ -1,5 +1,6 @@
 import { HasLogging } from "./debug";
 import UserAwareness from "./components/UserAwareness.svelte";
+import { mountComponent, type MountedComponent } from "./ui/svelteHost.svelte";
 import { trackPromise } from "./trackPromise";
 import type { HasProvider } from "./HasProvider";
 
@@ -13,8 +14,8 @@ export interface AwarenessHost {
 	doc: HasProvider & { whenReady(): Promise<unknown>; path?: string };
 	/**
 	 * Resolves the anchor inside `containerEl` that the avatar element is
-	 * inserted relative to, along with the insertion position. Called once
-	 * during `install()`. Returning `null` skips mounting.
+	 * inserted relative to, along with the insertion position. Called whenever
+	 * the host view refreshes. Returning `null` skips mounting.
 	 */
 	resolveAnchor(containerEl: HTMLElement): {
 		anchor: HTMLElement;
@@ -31,21 +32,66 @@ export interface AwarenessHost {
 	 * attached to. When present, the popover exposes attribution controls.
 	 */
 	getEditor?: () => unknown;
+	/**
+	 * Optional: bring the host view to where a peer is looking. When
+	 * present, clicking a peer's avatar calls it with that peer's user id;
+	 * returns false when the peer has published nothing to go to.
+	 */
+	locateUser?: (userId: string) => boolean;
+}
+
+export interface AwarenessAnchor {
+	anchor: HTMLElement;
+	position: InsertPosition;
+}
+
+export function resolveMarkdownAwarenessAnchor(
+	containerEl: HTMLElement,
+	mode: "preview" | "source",
+): AwarenessAnchor | null {
+	const modeRoot = containerEl.querySelector(
+		mode === "preview" ? ".markdown-reading-view" : ".markdown-source-view",
+	);
+	const inlineTitle = modeRoot?.querySelector(
+		".inline-title",
+	) as HTMLElement | null;
+	if (inlineTitle) {
+		return { anchor: inlineTitle, position: "afterend" };
+	}
+
+	const modeContent = modeRoot?.querySelector(
+		mode === "preview" ? ".markdown-preview-sizer" : ".cm-sizer",
+	) as HTMLElement | null;
+	if (modeContent) {
+		return { anchor: modeContent, position: "afterbegin" };
+	}
+
+	const viewContent = containerEl.querySelector<HTMLElement>(".view-content");
+	return viewContent
+		? { anchor: viewContent, position: "afterbegin" }
+		: null;
 }
 
 export class AwarenessViewPlugin extends HasLogging {
 	private host: AwarenessHost;
 	private destroyed = false;
-	private awarenessComponent?: UserAwareness;
+	private ready = false;
+	private awarenessComponent?: MountedComponent;
 	private awarenessElement?: HTMLElement;
-	private relayUsersStore: any;
+	private positioningParent?: HTMLElement;
+	private addedPositioningClass = false;
+	private relayUsersStore: unknown;
 
-	constructor(host: AwarenessHost, relayUsersStore: any) {
+	constructor(host: AwarenessHost, relayUsersStore: unknown) {
 		super();
 		this.host = host;
 		this.relayUsersStore = relayUsersStore;
 		this.setLoggers(`[AwarenessView](${this.host.doc.path ?? this.host.doc.guid})`);
-		this.install();
+		void this.install().catch((error) => {
+			if (!this.destroyed) {
+				this.warn("install failed", error);
+			}
+		});
 	}
 
 	private async install() {
@@ -53,8 +99,8 @@ export class AwarenessViewPlugin extends HasLogging {
 
 		this.log("Installing awareness component");
 
-		// Wrap the title immediately to avoid focus loss later
-		this.wrapTitle();
+		// Create the empty container immediately to avoid focus loss later.
+		this.refresh();
 
 		// Wait for the document to be ready
 		await trackPromise(
@@ -64,16 +110,15 @@ export class AwarenessViewPlugin extends HasLogging {
 
 		if (this.destroyed) return;
 
-		// Mount the Svelte component (needs awareness to be available)
-		this.mountAwarenessComponent();
+		this.ready = true;
+		this.refresh();
 	}
 
-	private wrapTitle() {
-		const containerEl = this.host.view?.containerEl;
-		if (!containerEl || this.destroyed) return;
+	public refresh() {
+		if (this.destroyed) return;
 
-		// Already created
-		if (this.awarenessElement) return;
+		const containerEl = this.host.view?.containerEl;
+		if (!containerEl) return;
 
 		const resolved = this.host.resolveAnchor(containerEl);
 		if (!resolved) {
@@ -81,25 +126,87 @@ export class AwarenessViewPlugin extends HasLogging {
 			return;
 		}
 
-		// Create container for the awareness component
-		this.awarenessElement = containerEl.ownerDocument.createElement("div");
-		this.awarenessElement.className = "user-awareness-container";
-		if (this.host.variantClass) {
-			this.awarenessElement.classList.add(this.host.variantClass);
+		if (!this.awarenessElement) {
+			this.awarenessElement = containerEl.createDiv();
+			this.awarenessElement.className = "user-awareness-container";
+			if (this.host.variantClass) {
+				this.awarenessElement.classList.add(this.host.variantClass);
+			}
 		}
 
-		resolved.anchor.insertAdjacentElement(resolved.position, this.awarenessElement);
+		if (!this.isAtResolvedAnchor(resolved)) {
+			const inserted = resolved.anchor.insertAdjacentElement(
+				resolved.position,
+				this.awarenessElement,
+			);
+			if (!inserted) {
+				this.warn("Could not insert awareness component at resolved anchor");
+				return;
+			}
+		}
 
 		this.host.configureContainer?.(this.awarenessElement);
 
 		// The CSS pins the container top-right of its positioning parent. Make
 		// sure that parent can host absolute children.
-		const positioningParent =
+		this.setPositioningParent(
 			resolved.position === "afterbegin" || resolved.position === "beforeend"
 				? resolved.anchor
-				: resolved.anchor.parentElement;
-		if (positioningParent) {
-			positioningParent.addClass("user-awareness-positioning-parent");
+				: resolved.anchor.parentElement,
+		);
+
+		if (this.ready && !this.awarenessComponent) {
+			this.mountAwarenessComponent();
+		}
+	}
+
+	private isAtResolvedAnchor(resolved: AwarenessAnchor): boolean {
+		if (!this.awarenessElement) return false;
+
+		switch (resolved.position) {
+			case "afterbegin":
+				return resolved.anchor.firstElementChild === this.awarenessElement;
+			case "beforeend":
+				return resolved.anchor.lastElementChild === this.awarenessElement;
+			case "beforebegin":
+				return (
+					resolved.anchor.previousElementSibling === this.awarenessElement
+				);
+			case "afterend":
+				return resolved.anchor.nextElementSibling === this.awarenessElement;
+		}
+	}
+
+	private setPositioningParent(parent: HTMLElement | null) {
+		if (parent === this.positioningParent) {
+			if (
+				parent &&
+				!parent.classList.contains("user-awareness-positioning-parent")
+			) {
+				parent.classList.add("user-awareness-positioning-parent");
+				this.addedPositioningClass = true;
+			}
+			return;
+		}
+
+		if (this.positioningParent && this.addedPositioningClass) {
+			this.positioningParent.classList.remove(
+				"user-awareness-positioning-parent",
+			);
+		}
+
+		this.positioningParent = parent ?? undefined;
+		this.addedPositioningClass = false;
+		if (
+			this.positioningParent &&
+			!this.positioningParent.classList.contains(
+				"user-awareness-positioning-parent",
+			)
+		) {
+			this.positioningParent.classList.add(
+				"user-awareness-positioning-parent",
+			);
+			this.addedPositioningClass = true;
 		}
 	}
 
@@ -115,13 +222,14 @@ export class AwarenessViewPlugin extends HasLogging {
 
 		// Create and mount the Svelte component
 		try {
-			this.awarenessComponent = new UserAwareness({
+			this.awarenessComponent = mountComponent(UserAwareness, {
 				target: this.awarenessElement,
 				props: {
 					awareness: provider.awareness,
 					relayUsers: this.relayUsersStore,
 					vertical: this.host.vertical ?? false,
 					getEditor: this.host.getEditor,
+					locateUser: this.host.locateUser,
 				},
 			});
 
@@ -136,7 +244,7 @@ export class AwarenessViewPlugin extends HasLogging {
 
 		if (this.awarenessComponent) {
 			try {
-				this.awarenessComponent.$destroy();
+				this.awarenessComponent.destroy();
 				this.awarenessComponent = undefined;
 				this.log("Awareness component destroyed");
 			} catch (error) {
@@ -149,6 +257,7 @@ export class AwarenessViewPlugin extends HasLogging {
 			this.awarenessElement = undefined;
 		}
 
-		this.host = null as any;
+		this.setPositioningParent(null);
+		this.host = null as unknown as typeof this.host;
 	}
 }

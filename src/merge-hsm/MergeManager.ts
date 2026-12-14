@@ -17,10 +17,14 @@ import * as Y from 'yjs';
 import { trackAsyncCleanup } from '../reloadUtils';
 import { MergeHSM } from './MergeHSM';
 import type {
+  SyncMachine,
   SyncStatus,
   MergeEffect,
   PersistedMergeState,
   PersistedStateMeta,
+  PersistedCanvasState,
+  ManagedFile,
+  ConflictProvider,
   CreatePersistence,
   PersistenceMetadata,
   LCAState,
@@ -28,34 +32,30 @@ import type {
   Fork,
   FrontMatterPrimitives,
   MergeEvent,
-  ResolveHunkEvent,
   StatePath,
+  ActiveAccessMode,
 } from './types';
 import type { ConflictInfoSnapshot } from './conflict';
+import type { BlockDecision } from './conflictValue';
 import type { TimeProvider } from '../TimeProvider';
 import { DefaultTimeProvider } from '../TimeProvider';
 import { ObservableMap } from '../observable/ObservableMap';
 import { validateUpdate } from '../storage/yjs-validation';
 import {
+  advanceSVByUpdate,
   classifyUpdate as classifyUpdateSV,
-  decodeSV,
-  type DecodedSV,
-  snapshotContainsUpdate,
-  snapshotContains,
-  snapshotFromDoc,
-  snapshotFromUpdate,
-  snapshotHasDeleteSet,
-  snapshotIsAhead,
-  snapshotStateVector,
+  type DecodedDeleteSet,
+  decodeUpdateDeleteSet,
+  deleteSetContains,
+  mergeDecodedDeleteSets,
   snapshotsEqual,
-  stateVectorFromSnapshot,
-  svEqual,
-  svIsAhead,
   updateHasDeleteSet,
   type YjsSnapshot,
-} from './state-vectors';
-import { metrics, curryLog } from '../debug';
+} from './snapshots';
+import { curryLog, describeError } from '../debug';
 import { trackPromise } from '../trackPromise';
+import { ResidencyPool, WakePriority } from './ResidencyPool';
+import type { HibernationState, WakeRequest } from './ResidencyPool';
 
 // =============================================================================
 // Types
@@ -76,6 +76,14 @@ export interface MergeManagerDocument {
   hasProviderIntegration(): boolean;
   /** Create/return the remote YDoc. */
   ensureRemoteDoc(): import('yjs').Doc;
+  // The ManagedFile lifecycle contract, implemented by Document: the
+  // residency pool drives documents and managed files uniformly.
+  /** Build the working form (idempotent). */
+  wake(): void;
+  /** Release the working form; false defers (in-flight invoke). */
+  tryHibernate(): boolean;
+  /** Apply remote update bytes through the file's own machine. */
+  applyRemoteUpdate(update: Uint8Array): void;
 }
 
 export interface MergeManagerConfig {
@@ -104,7 +112,7 @@ export interface MergeManagerConfig {
   /**
    * Callback to bulk-load lightweight state metadata for cache initialization.
    * Called during initialize() to populate LCA metadata and state vector caches.
-   * Production: pass a function that uses getAllStateMeta from MergeHSMDatabase.
+   * Production: pass a function that reads this folder from the shared HSMStore metadata index.
    * Tests: can omit for default empty array.
    */
   loadAllStates?: () => Promise<PersistedStateMeta[]>;
@@ -117,7 +125,10 @@ export interface MergeManagerConfig {
   loadState?: (guid: string) => Promise<PersistedMergeState | null>;
 
   /** Callback when an effect is emitted by any HSM */
-  onEffect?: (guid: string, effect: MergeEffect) => void;
+  onEffect?: (guid: string, effect: MergeEffect) => void | Promise<void>;
+
+  persistStateBarrier?: (guid: string, state: PersistedMergeState) => Promise<void>;
+
 
   /**
    * Callback to get disk state for a document (for polling).
@@ -181,85 +192,39 @@ export type MergeTransitionCallback = (
   info: MergeTransitionInfo,
 ) => void;
 
-type ServerAdvertisedHead =
-  | {
-      kind: 'stateVector';
-      stateVector: DecodedSV;
-    }
-  | {
-      kind: 'snapshot';
-      snapshot: YjsSnapshot;
-    };
-
-function stateVectorFromPersistedSnapshot(snapshot: Uint8Array | null | undefined): Uint8Array | null {
-  if (!snapshot) return null;
-  try {
-    return stateVectorFromSnapshot({ snapshot });
-  } catch {
-    return null;
-  }
-}
-
-function stateVectorFromSnapshotOrLegacy(
-  snapshot: Uint8Array | null | undefined,
-  legacyStateVector: Uint8Array | null | undefined,
-): Uint8Array | null {
-  return stateVectorFromPersistedSnapshot(snapshot) ?? legacyStateVector ?? null;
-}
-
-function advertisedStateVector(head: ServerAdvertisedHead): DecodedSV {
-  return head.kind === 'snapshot'
-    ? snapshotStateVector(head.snapshot)
-    : head.stateVector;
-}
-
+/**
+ * Restore a persisted LCA. Records written before snapshots were persisted
+ * carry no usable baseline and restore as null; recovery re-derives it.
+ */
 function restorePersistedLCA(lca: PersistedMergeState['lca']): LCAState | null {
-  if (!lca) return null;
-  const stateVector = stateVectorFromSnapshotOrLegacy(
-    lca.snapshot,
-    lca.stateVector,
-  );
-  if (!stateVector) return null;
+  if (!lca?.snapshot) return null;
   return {
     contents: lca.contents,
     meta: { hash: lca.hash, mtime: lca.mtime },
-    stateVector,
-    ...(lca.snapshot ? { snapshot: lca.snapshot } : {}),
+    snapshot: lca.snapshot,
   };
 }
 
 function restorePersistedLCAMeta(lca: LCAMeta | null): LCAState | null {
-  if (!lca) return null;
-  const stateVector = stateVectorFromSnapshotOrLegacy(
-    lca.snapshot,
-    lca.stateVector,
-  );
-  if (!stateVector) return null;
+  if (!lca?.snapshot) return null;
   return {
     contents: null,
     meta: lca.meta,
-    stateVector,
-    ...(lca.snapshot ? { snapshot: lca.snapshot } : {}),
+    snapshot: lca.snapshot,
   };
 }
 
+/**
+ * Restore a persisted fork. Records written before snapshots were persisted
+ * restore as null: the disk-ingested content still sits in localDoc, so
+ * classification falls back to ordinary divergence against the LCA.
+ */
 function restorePersistedFork(fork: PersistedMergeState['fork']): Fork | null {
-  if (!fork) return null;
-  const localStateVector = stateVectorFromSnapshotOrLegacy(
-    fork.localSnapshot,
-    fork.localStateVector,
-  );
-  const remoteStateVector = stateVectorFromSnapshotOrLegacy(
-    fork.remoteSnapshot,
-    fork.remoteStateVector,
-  );
-  if (!localStateVector || !remoteStateVector) return null;
+  if (!fork?.localSnapshot || !fork.remoteSnapshot) return null;
   return {
     base: fork.base,
-    localStateVector,
-    remoteStateVector,
-    ...(fork.localSnapshot ? { localSnapshot: fork.localSnapshot } : {}),
-    ...(fork.remoteSnapshot ? { remoteSnapshot: fork.remoteSnapshot } : {}),
+    localSnapshot: fork.localSnapshot,
+    remoteSnapshot: fork.remoteSnapshot,
     origin: fork.origin,
     created: fork.created,
     captureMark: fork.captureMark,
@@ -269,12 +234,11 @@ function restorePersistedFork(fork: PersistedMergeState['fork']): Fork | null {
 function lcaToMeta(lca: LCAState): LCAMeta {
   return {
     meta: lca.meta,
-    ...(lca.snapshot ? { snapshot: lca.snapshot } : {}),
-    ...(!lca.snapshot ? { stateVector: lca.stateVector } : {}),
+    snapshot: lca.snapshot,
   };
 }
 
-function stateVectorsEqual(
+function headBytesEqual(
   a: Uint8Array | null | undefined,
   b: Uint8Array | null | undefined,
 ): boolean {
@@ -295,8 +259,8 @@ function syncStatusesEqual(a: SyncStatus | undefined, b: SyncStatus): boolean {
     a.guid === b.guid &&
     a.status === b.status &&
     a.diskMtime === b.diskMtime &&
-    stateVectorsEqual(a.localStateVector, b.localStateVector) &&
-    stateVectorsEqual(a.remoteStateVector, b.remoteStateVector)
+    headBytesEqual(a.localSnapshot, b.localSnapshot) &&
+    headBytesEqual(a.remoteSnapshot, b.remoteSnapshot)
   );
 }
 
@@ -305,37 +269,9 @@ function syncStatusesEqual(a: SyncStatus | undefined, b: SyncStatus): boolean {
 // =============================================================================
 
 /** Memory state for a document */
-export type HibernationState = 'hibernated' | 'working' | 'cached' | 'active';
-
-function emptyHibernationStateCounts(): Record<HibernationState, number> {
-  return {
-    hibernated: 0,
-    working: 0,
-    cached: 0,
-    active: 0,
-  };
-}
-
-/** Wake priority levels (lower number = higher priority) */
-export enum WakePriority {
-  /** P1: Editor opened — immediate, blocking */
-  OPEN_DOC = 1,
-  /** P2: External file change detected */
-  DISK_EDIT = 2,
-  /** P3: Inbound CBOR remote update */
-  REMOTE_UPDATE = 3,
-  /** P4: Background cache validation sweep */
-  CACHE_VALIDATION = 4,
-}
-
-export interface WakeRequest {
-  guid: string;
-  priority: WakePriority;
-  /** Raw update bytes to buffer (for P3 wake from remote update) */
-  update?: Uint8Array;
-  /** Signal that the document should connect its provider after waking (for fork reconciliation) */
-  connect?: boolean;
-}
+export { WakePriority, ResidencyPool } from './ResidencyPool';
+export type { HibernationState, WakeRequest } from './ResidencyPool';
+// Residency vocabulary stays importable from this module for existing callers.
 
 export interface HibernationConfig {
   /** Timeout in ms before warm documents re-hibernate (default: 60000) */
@@ -352,9 +288,6 @@ export class MergeManager {
   // Sync status for ALL registered documents - Observable per spec
   private readonly _syncStatus = new ObservableMap<string, SyncStatus>('MergeManager.syncStatus');
 
-  // GUIDs with editor open (lock acquired)
-  private activeDocs: Set<string> = new Set();
-
   // Track destroyed state to prevent operations after cleanup
   private destroyed = false;
   private shuttingDown = false;
@@ -362,9 +295,7 @@ export class MergeManager {
   beginShutdown(): void {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
-    for (const [guid] of this._hibernateTimers) {
-      this.clearHibernateTimer(guid);
-    }
+    this.residency.shutdown();
     // Tear down each HSM's localPersistence so its IDB connection closes.
     // Document.destroy → releaseLock only triggers a 'release' cleanup
     // (deactivateEditor) and never destroys localPersistence; an open
@@ -395,9 +326,6 @@ export class MergeManager {
   // without opening each per-document Yjs IndexedDB.
   private _stateMetaCache = new Map<string, PersistedStateMeta>();
 
-  // Legacy local state vector cache - populated only for old records without snapshots.
-  private _legacyLocalStateVectorCache = new Map<string, Uint8Array | null>();
-
   // Local snapshot cache - bulk-loaded during initialize()
   // Used for delete-set-aware sync hints without opening per-document IDBs
   private _localSnapshotCache = new Map<string, Uint8Array | null>();
@@ -407,54 +335,56 @@ export class MergeManager {
   // Hibernation State
   // =========================================================================
 
-  /** Memory state per document: hibernated (no YDocs), warm (loaded), active (editor open) */
-  private _hibernationState = new Map<string, HibernationState>();
-
-  /** Buffered raw update bytes for hibernated documents. Compacted via Y.mergeUpdates. */
-  private _hibernationBuffer = new Map<string, Uint8Array>();
-
-  /** Hibernate timers: guid → timer ID. When timer fires, warm → hibernated. */
-  private _hibernateTimers = new Map<string, number>();
-
-  /** Wake queue: sorted by priority (lower = higher priority). */
-  private _wakeQueue: WakeRequest[] = [];
-
-  /** Currently waking documents (bounded concurrency). */
-  private _wakingDocs = new Set<string>();
+  /** The folder's residency pool: hibernation, wake queue, LRU, leases. */
+  private residency!: ResidencyPool;
 
   /** Full persisted-state loads requested by active entry. */
   private _activeStateLoads = new Set<string>();
 
   /**
-   * LRU cache of warm document GUIDs. Insertion order = access order
-   * (least recently used first). Capacity bounded by _maxConcurrentWarm.
-   * When full, the oldest entry is evicted (hibernated) to make room.
+   * Documents whose initial persisted-state read is still in flight. Their
+   * idle mode determination is already queued behind that read, so the
+   * workspace scan must not race it with one of its own.
    */
-  private _warmLRU = new Map<string, number>();
-
-  /** Whether the wake queue processor is currently running. */
-  private _isProcessingWakeQueue = false;
+  private _pendingPersistenceLoads = new Set<string>();
 
   /**
-   * Remote state we have actually incorporated locally, tracked as an SV for
-   * gap detection against later incremental updates.
+   * Remote state we have actually incorporated locally, tracked as decoded
+   * insert clocks for gap detection against later incremental updates.
    */
   private _appliedRemoteSV = new Map<string, Map<number, number>>();
 
   /**
-   * Remote state we have actually incorporated locally, tracked as a merged
-   * full update when available. Used for delete-set-aware stale detection.
+   * Delete-set companion to _appliedRemoteSV, present once a full-state
+   * download has seeded a complete baseline. Together the two are the
+   * decoded halves of the applied-remote snapshot. Kept decoded and
+   * advanced incrementally per applied update — never re-derived from
+   * accumulated update bytes, which would cost O(total history) on every
+   * folder event.
    */
-  private _appliedRemoteUpdate = new Map<string, Uint8Array>();
+  private _appliedRemoteDS = new Map<string, DecodedDeleteSet>();
 
   /**
-   * Server-advertised head metadata from the folder subdoc index. This is
-   * metadata about what the server has, not proof of what we have applied.
+   * The sync machine per guid — documents register their MergeHSM at
+   * createHSM, canvases their CanvasHSM at managed-file registration.
+   * Server-head routing addresses machines through this map without
+   * knowing kinds; the machines' own bases answer every comparison, so
+   * the merge layer holds no fleet head table.
    */
-  private _serverAdvertisedHeads = new Map<string, ServerAdvertisedHead>();
+  private _syncMachines = new Map<string, SyncMachine>();
 
-  /** Per-HSM effect subscription unsubscribers, keyed by guid. */
+  /** Per-HSM manager subscription unsubscribers, keyed by guid. */
   private _hsmUnsubs = new Map<string, () => void>();
+
+  /** Bulk-loaded metadata for managed-file records (kind-discriminated). */
+  private _managedMetaCache = new Map<string, PersistedStateMeta>();
+
+  /**
+   * Per-guid conflict surfaces. Documents register at createHSM; other
+   * types register when they can materialize conflicts. The public
+   * conflict API is pure delegation — no file-type knowledge here.
+   */
+  private _conflictProviders = new Map<string, ConflictProvider>();
 
   // Hibernation configuration
   private _hibernateTimeoutMs: number;
@@ -467,7 +397,9 @@ export class MergeManager {
   private _folderGuid: string;
   private hashFn?: (contents: string) => Promise<string>;
   private loadAllStates?: () => Promise<PersistedStateMeta[]>;
-  private onEffect?: (guid: string, effect: MergeEffect) => void;
+  private onEffect?: (guid: string, effect: MergeEffect) => void | Promise<void>;
+
+  private persistStateBarrier?: MergeManagerConfig['persistStateBarrier'];
   private getDiskState?: (path: string) => Promise<{
     contents: string;
     mtime: number;
@@ -488,6 +420,7 @@ export class MergeManager {
     this.hashFn = config.hashFn;
     this.loadAllStates = config.loadAllStates;
     this.onEffect = config.onEffect;
+    this.persistStateBarrier = config.persistStateBarrier;
     this.getDiskState = config.getDiskState;
     this.loadState = config.loadState;
     this.createPersistence = config.createPersistence;
@@ -498,6 +431,16 @@ export class MergeManager {
     // Hibernation defaults
     this._hibernateTimeoutMs = config.hibernation?.hibernateTimeoutMs ?? 60_000;
     this._maxConcurrentWarm = config.hibernation?.maxConcurrentWarm ?? 5;
+
+    this.residency = new ResidencyPool({
+      timeProvider: this.timeProvider,
+      folderGuid: this._folderGuid,
+      getDocument: (guid) => this._getDocument(guid),
+      isDestroyed: () => this.destroyed,
+      isShuttingDown: () => this.shuttingDown,
+      hibernateTimeoutMs: this._hibernateTimeoutMs,
+      maxConcurrentWarm: this._maxConcurrentWarm,
+    });
   }
 
   // ===========================================================================
@@ -508,23 +451,11 @@ export class MergeManager {
    * Wake queue slot usage for the resource meter UI.
    */
   getWakeQueueStats(): { used: number; pending: number; total: number } {
-    let warmCount = 0;
-    for (const [, state] of this._hibernationState) {
-      if (state === 'working') warmCount++;
-    }
-    return {
-      used: warmCount + this._wakingDocs.size,
-      pending: this._wakeQueue.length,
-      total: this._maxConcurrentWarm,
-    };
+    return this.residency.getWakeQueueStats();
   }
 
   getHibernationStateCounts(): Record<HibernationState, number> {
-    const counts = emptyHibernationStateCounts();
-    for (const state of this._hibernationState.values()) {
-      counts[state]++;
-    }
-    return counts;
+    return this.residency.getHibernationStateCounts();
   }
 
   shouldMaterializeOnStartup(
@@ -568,7 +499,6 @@ export class MergeManager {
     if (!lca) return false;
 
     if (meta.localSnapshot) {
-      if (!lca.snapshot) return false;
       try {
         return snapshotsEqual(
           { snapshot: meta.localSnapshot },
@@ -577,10 +507,6 @@ export class MergeManager {
       } catch {
         return false;
       }
-    }
-
-    if (meta.localStateVector) {
-      return stateVectorsEqual(meta.localStateVector, lca.stateVector);
     }
 
     // A clean hibernated document may have compacted away its local head.
@@ -602,21 +528,6 @@ export class MergeManager {
    */
   getVaultId(guid: string): string {
     return this._getVaultId(guid);
-  }
-
-  /**
-   * Set local-only mode on multiple HSMs.
-   * When enabled, ops accumulate instead of syncing between localDoc and remoteDoc.
-   * When disabled, accumulated ops are flushed.
-   */
-  setLocalOnly(guids: string[], localOnly: boolean): void {
-    for (const guid of guids) {
-      const doc = this._getDocument(guid);
-      const hsm = doc?.hsm;
-      if (hsm) {
-        hsm.setLocalOnly(localOnly);
-      }
-    }
   }
 
   /**
@@ -656,23 +567,88 @@ export class MergeManager {
     return hsm;
   }
 
+  /**
+   * Register a guid's conflict surface. Returns the unsubscriber; the
+   * registration also falls away with stopTracking/destroy.
+   */
+  registerConflictProvider(guid: string, provider: ConflictProvider): () => void {
+    this._conflictProviders.set(guid, provider);
+    return () => {
+      if (this._conflictProviders.get(guid) === provider) {
+        this._conflictProviders.delete(guid);
+      }
+    };
+  }
+
+  private conflictProviderFor(guid: string): ConflictProvider {
+    const provider = this._conflictProviders.get(guid);
+    if (!provider) {
+      throw new Error(`No conflict provider registered for ${guid}`);
+    }
+    return provider;
+  }
+
+  /**
+   * Re-attach a forked idle document to its own remote replica.
+   *
+   * A document that forked while resting holds no replica: the machine's
+   * pointer was nulled at hibernation while the document's own YDoc stayed
+   * live on a connected, synced provider. Reconciliation has nothing to merge
+   * against until the two are re-joined. Waking rather than assigning also
+   * drains anything buffered while detached and holds off re-hibernation, so
+   * the attach cannot be undone before the reconcile reads it.
+   *
+   * Returns whether the machine now holds a replica.
+   */
+  prepareForkReconcile(guid: string): boolean {
+    const doc = this._getDocument(guid);
+    const hsm = doc?.hsm;
+    if (!doc || !hsm) return false;
+    if (!hsm.hasFork() || !hsm.matches('idle.localAhead')) return false;
+    if (hsm.getRemoteDoc()) return true;
+    const remoteDoc = doc.ensureRemoteDoc();
+    if (!remoteDoc) return false;
+    this.wake(guid, remoteDoc);
+    return hsm.getRemoteDoc() !== null;
+  }
+
   async getConflictInfo(guid: string): Promise<ConflictInfoSnapshot> {
-    const hsm = await this.prepareHeadlessConflictResolution(guid);
-    return hsm.getConflictInfoSnapshot();
+    return (await this.conflictProviderFor(guid).getConflictInfo()) as ConflictInfoSnapshot;
   }
 
-  async resolveConflict(guid: string, contents: string): Promise<StatePath> {
-    const hsm = await this.prepareHeadlessConflictResolution(guid);
-    return hsm.resolveConflictContents(contents);
+  async resolveConflict(guid: string, conflictId: string, contents: string): Promise<StatePath> {
+    return (await this.conflictProviderFor(guid).resolveConflict(conflictId, contents)) as StatePath;
   }
 
-  async resolveConflictHunk(
+  async decideConflictBlock(
     guid: string,
-    hunkId: string,
-    resolution: ResolveHunkEvent['resolution'],
+    conflictId: string,
+    blockId: string,
+    decision: BlockDecision,
   ): Promise<StatePath> {
-    const hsm = await this.prepareHeadlessConflictResolution(guid);
-    return hsm.resolveConflictHunk(hunkId, resolution);
+    return (await this.conflictProviderFor(guid).decideConflictBlock(
+      conflictId,
+      blockId,
+      decision,
+    )) as StatePath;
+  }
+
+  /** The MergeHSM-backed conflict dialect: the conflict value and decisions on its blocks. */
+  private createDocumentConflictProvider(guid: string): ConflictProvider {
+    return {
+      getConflictInfo: async () => {
+        const hsm = await this.prepareHeadlessConflictResolution(guid);
+        return hsm.getConflictInfoSnapshot();
+      },
+      resolveConflict: async (conflictId: string, contents: string) => {
+        const hsm = await this.prepareHeadlessConflictResolution(guid);
+        return hsm.resolveConflict(conflictId, contents);
+      },
+      decideConflictBlock: async (conflictId: string, blockId: string, decision: unknown) => {
+        const hsm = await this.prepareHeadlessConflictResolution(guid);
+        return hsm.decideConflictBlock(conflictId, blockId, decision as BlockDecision);
+      },
+    };
   }
 
   /**
@@ -700,7 +676,7 @@ export class MergeManager {
       try {
         listener(guid, path, info);
       } catch (error) {
-        this._error(`transition listener error for ${guid}: ${error}`);
+        this._error(`transition listener error for ${guid}: ${describeError(error)}`);
       }
     }
   }
@@ -724,6 +700,7 @@ export class MergeManager {
     getCurrentDiskMetadata?: () => { mtime: number; hash?: string } | null;
     getPersistenceMetadata?: () => PersistenceMetadata;
     isFolderConnected?: () => boolean;
+    getAccessMode?: () => ActiveAccessMode;
   }): MergeHSM {
     const {
       guid,
@@ -733,10 +710,8 @@ export class MergeManager {
       getCurrentDiskMetadata,
       getPersistenceMetadata,
       isFolderConnected,
+      getAccessMode,
     } = config;
-
-    // Get lightweight metadata from cache (bulk-loaded during initialize())
-    const localStateVector = this.getLocalStateVector(guid);
 
     const hsm = new MergeHSM({
       guid,
@@ -749,7 +724,9 @@ export class MergeManager {
       persistenceMetadata: getPersistenceMetadata?.(),
       diskLoader: getDiskContent,
       isFolderConnected,
+      getAccessMode,
       yaml: this._yaml ?? undefined,
+      persistStateBarrier: state => this.persistStateBarrier?.(guid, state) ?? Promise.resolve(),
     });
 
     hsm.setOnTransition((info) => {
@@ -757,10 +734,10 @@ export class MergeManager {
     });
 
     // Wire effect handler before any events — effects can fire during send().
-    const unsub = hsm.subscribe((effect) => {
+    const unsubscribeEffects = hsm.subscribe((effect) => {
       if (effect.type === 'REQUEST_HIBERNATE') {
         // Hibernate on next microtask so the current transition completes first
-        Promise.resolve().then(() => this.hibernate(guid));
+        void Promise.resolve().then(() => this.hibernate(guid));
         return;
       }
       if (effect.type === 'REQUEST_PROVIDER_SYNC') {
@@ -777,13 +754,34 @@ export class MergeManager {
         if (this._getDocument(guid)) {
           connect();
         } else {
-          Promise.resolve().then(connect);
+          void Promise.resolve().then(connect);
         }
       }
       // Forward all effects to onEffect handler for IDB persistence etc.
       this.handleHSMEffect(guid, effect);
     });
-    this._hsmUnsubs.set(guid, unsub);
+    const unsubscribeDestroyed = hsm.onDestroyed(() => {
+      // Intent edge: stop wake/hibernate now so a destroying HSM is never
+      // re-woken or treated as active. Keep the effect subscription and caches
+      // until the machine-driven teardown emits its final PERSIST_STATE, then
+      // drop them at the terminal edge. The deferred unregister carries this
+      // HSM's own teardown bundle: a new HSM registered for the same guid
+      // before cleanup settles must keep its subscriptions and providers.
+      this.stopTracking(guid);
+      void hsm.awaitCleanupSettled().finally(() => this.unregisterHSM(guid, unsubs));
+    });
+    const unsubscribeConflicts = this.registerConflictProvider(
+      guid,
+      this.createDocumentConflictProvider(guid),
+    );
+    const unsubscribeMachine = this.registerSyncMachine(guid, hsm);
+    const unsubs = () => {
+      unsubscribeEffects();
+      unsubscribeDestroyed();
+      unsubscribeConflicts();
+      unsubscribeMachine();
+    };
+    this._hsmUnsubs.set(guid, unsubs);
 
     // Enter loading state — HSM accumulates events until async load completes
     hsm.send({ type: 'LOAD', guid });
@@ -796,21 +794,20 @@ export class MergeManager {
         lca: restorePersistedLCAMeta(persistedMeta.lcaMeta),
         disk: persistedMeta.disk,
         localSnapshot: persistedMeta.localSnapshot ?? null,
-        localStateVector: persistedMeta.localSnapshot
-          ? null
-          : persistedMeta.localStateVector ?? null,
         deferredConflict: persistedMeta.deferredConflict,
         fork: null,
       });
       hsm.send({ type: 'SET_MODE_IDLE_COLD' });
-      this._hibernationState.set(guid, 'hibernated');
-      this._updateWakeQueueMetrics();
+      this.residency.markCold(guid);
+      this.residency.updateMetrics();
       return hsm;
     }
 
     // Async-load full per-document state from IDB (includes lca.contents and fork)
     const loadStateFn = this.loadState ?? (() => Promise.resolve(null));
+    this._pendingPersistenceLoads.add(guid);
     loadStateFn(guid).then((state) => {
+      this._pendingPersistenceLoads.delete(guid);
       if (this.destroyed) return;
       // Build full LCA from IDB state (the source of truth for contents)
       const lca = restorePersistedLCA(state?.lca ?? null);
@@ -818,19 +815,20 @@ export class MergeManager {
         type: 'PERSISTENCE_LOADED',
         lca,
         disk: state?.disk ?? null,
+        // The session's own look at the file rides along with the persisted
+        // record so the load-time guards cannot reach a verdict without it.
+        // Sent separately it was silently discarded whenever mode
+        // determination had already moved the HSM to a state that ignores it,
+        // and the machine then settled as synced on a stale record.
+        observedDisk: currentDiskMetadata,
         localSnapshot: state?.localSnapshot ?? null,
-        localStateVector: state?.localSnapshot
-          ? null
-          : state
-            ? state.localStateVector ?? null
-            : localStateVector,
         deferredConflict: state?.deferredConflict,
         fork: restorePersistedFork(state?.fork ?? null),
       });
-      this.sendDiskMetadataChangedIfNeeded(hsm, state?.disk ?? null, currentDiskMetadata);
       hsm.send({ type: 'SET_MODE_IDLE' });
-      this._updateWakeQueueMetrics();
+      this.residency.updateMetrics();
     }).catch((err) => {
+      this._pendingPersistenceLoads.delete(guid);
       this._error(`Failed to load state for ${guid}: ${err}`);
       // On IDB failure, pass null LCA — metadata without contents would
       // produce wrong merge results. The HSM treats null as "no prior state".
@@ -839,32 +837,13 @@ export class MergeManager {
         type: 'PERSISTENCE_LOADED',
         lca,
         disk: null,
-        localStateVector,
+        localSnapshot: this._localSnapshotCache.get(guid) ?? null,
       });
       hsm.send({ type: 'SET_MODE_IDLE' });
-      this._updateWakeQueueMetrics();
+      this.residency.updateMetrics();
     });
 
     return hsm;
-  }
-
-  private sendDiskMetadataChangedIfNeeded(
-    hsm: MergeHSM,
-    persistedDisk: { hash: string; mtime: number } | null,
-    currentDisk: { mtime: number; hash?: string } | null,
-  ): void {
-    if (!currentDisk || !persistedDisk) return;
-    if (
-      currentDisk.mtime === persistedDisk.mtime &&
-      (currentDisk.hash === undefined || currentDisk.hash === persistedDisk.hash)
-    ) {
-      return;
-    }
-    hsm.send({
-      type: 'DISK_METADATA_CHANGED',
-      mtime: currentDisk.mtime,
-      ...(currentDisk.hash !== undefined ? { hash: currentDisk.hash } : {}),
-    });
   }
 
   /**
@@ -873,37 +852,58 @@ export class MergeManager {
    */
   notifyHSMCreated(guid: string): void {
     if (this.destroyed) return;
-    if (this._hibernationState.get(guid) === 'hibernated') {
-      this._updateWakeQueueMetrics();
-      return;
-    }
-    this._hibernationState.set(guid, 'cached');
-    this.resetHibernateTimer(guid);
-    this._updateWakeQueueMetrics();
+    this.residency.notifyHSMCreated(guid);
   }
 
   /**
-   * Notify MergeManager that an HSM was destroyed for a document.
-   * Cleans up hibernation tracking.
+   * Intent edge of HSM destruction: drop all in-memory tracking synchronously
+   * when destroy() begins, so wake/hibernate races and status reads resolve
+   * immediately. The effect subscription is intentionally left in place — only
+   * unregisterHSM (terminal edge) removes it, so the cleanup invoke's final
+   * PERSIST_STATE is still forwarded.
    */
-  notifyHSMDestroyed(guid: string): void {
+  private stopTracking(guid: string): void {
     if (this.destroyed) return;
-    this._hsmUnsubs.get(guid)?.();
-    this._hsmUnsubs.delete(guid);
-    this._hibernationState.delete(guid);
-    this._hibernationBuffer.delete(guid);
+    this.residency.forget(guid);
     this._appliedRemoteSV.delete(guid);
-    this._appliedRemoteUpdate.delete(guid);
-    this._serverAdvertisedHeads.delete(guid);
-    this.clearHibernateTimer(guid);
-    this.removeFromWarmLRU(guid);
+    this._appliedRemoteDS.delete(guid);
     this._syncStatus.delete(guid);
-    this.activeDocs.delete(guid);
     this._stateMetaCache.delete(guid);
     this._lcaCache.delete(guid);
-    this._legacyLocalStateVectorCache.delete(guid);
     this._localSnapshotCache.delete(guid);
-    this._updateWakeQueueMetrics();
+    this._managedMetaCache.delete(guid);
+    // Conflict providers and sync machines are removed only through their
+    // identity-guarded unsubscribes: a raw delete here would take out what
+    // a newer HSM registered for the same guid.
+  }
+
+  /**
+   * Terminal edge of HSM destruction: drop the effect subscription. Runs after
+   * awaitCleanupSettled so the cleanup invoke's final PERSIST_STATE is still
+   * forwarded to handleHSMEffect. Re-clears the caches the final persist may
+   * have repopulated; the deletes are idempotent with stopTracking.
+   */
+  private unregisterHSM(guid: string, expected?: () => void): void {
+    if (this.destroyed) return;
+    if (expected && this._hsmUnsubs.get(guid) !== expected) {
+      // A newer HSM owns this guid: run only the retiring HSM's own
+      // teardown bundle (its conflict unsubscribe is identity-guarded and
+      // leaves the new provider in place) and keep the live registration.
+      expected();
+      return;
+    }
+    this._hsmUnsubs.get(guid)?.();
+    this._hsmUnsubs.delete(guid);
+    this.residency.forget(guid);
+    this._appliedRemoteSV.delete(guid);
+    this._appliedRemoteDS.delete(guid);
+    this._syncStatus.delete(guid);
+    this._stateMetaCache.delete(guid);
+    this._lcaCache.delete(guid);
+    this._localSnapshotCache.delete(guid);
+    this._managedMetaCache.delete(guid);
+    // Conflict providers are removed only through their identity-guarded
+    // unsubscribe (part of the bundle above).
   }
 
   // ===========================================================================
@@ -915,11 +915,7 @@ export class MergeManager {
    * Returns 'hibernated' for unknown documents.
    */
   getHibernationState(guid: string): HibernationState {
-    return this._hibernationState.get(guid) ?? 'hibernated';
-  }
-
-  private isLoaded(state: HibernationState): boolean {
-    return state === 'working' || state === 'cached' || state === 'active';
+    return this.residency.getState(guid);
   }
 
   /**
@@ -927,7 +923,7 @@ export class MergeManager {
    * Returns null if no updates are buffered.
    */
   getHibernationBuffer(guid: string): Uint8Array | null {
-    return this._hibernationBuffer.get(guid) ?? null;
+    return this.residency.getBuffer(guid);
   }
 
   /**
@@ -937,41 +933,85 @@ export class MergeManager {
    * For P1 (OPEN_DOC), the caller should also call wake() directly for
    * synchronous/blocking wake (acquireLock needs the doc ready immediately).
    */
-  enqueueWake(request: WakeRequest): void {
+  // ===========================================================================
+  // Managed files (non-document types on the shared substrate)
+  // ===========================================================================
+
+  /**
+   * Register a non-document file with the hibernation substrate. Cold
+   * registrations start hibernated; warm ones enter the pool and start
+   * the hibernate countdown like any other warm file.
+   */
+  registerManagedFile(file: ManagedFile): void {
     if (this.destroyed) return;
+    this.residency.registerManagedFile(file);
+  }
 
-    const currentState = this.getHibernationState(request.guid);
+  unregisterManagedFile(guid: string): void {
+    if (!this.residency.unregisterManagedFile(guid)) return;
+    this._managedMetaCache.delete(guid);
+    // The sync-machine registration is removed only through its
+    // identity-guarded unsubscriber (held by the registering host); a raw
+    // delete here would take out a newer file's machine for the same guid.
+    this.stopTracking(guid);
+  }
 
-    // Buffer remote update bytes for hibernated documents
-    if (request.update) {
-      this.bufferUpdate(request.guid, request.update);
-    }
+  /**
+   * A managed file materialized lazily (any content access wakes it).
+   * Account the warm slot, deliver updates buffered while it hibernated,
+   * and bound the pool. Without the drain, a pending wake request would
+   * later be skipped as already-warm and the buffered bytes lost until an
+   * unrelated event.
+   */
+  notifyManagedFileWarm(guid: string): void {
+    this.residency.notifyManagedFileWarm(guid);
+  }
 
-    // Already active or warm — just reset the hibernate timer
-    if (this.isLoaded(currentState)) {
-      this.resetHibernateTimer(request.guid);
-      return;
-    }
+  /**
+   * Synchronously wake a managed file (the P1 analog of wake()): build
+   * the working form and drain buffered remote updates.
+   */
+  wakeManagedFile(guid: string): void {
+    this.residency.wakeManagedFile(guid);
+  }
 
-    // Already in the wake queue — update priority if higher
-    const existingIdx = this._wakeQueue.findIndex(r => r.guid === request.guid);
-    if (existingIdx >= 0) {
-      if (request.priority < this._wakeQueue[existingIdx].priority) {
-        this._wakeQueue[existingIdx].priority = request.priority;
-        this.sortWakeQueue();
-      }
-      return;
-    }
+  /** Bulk-loaded record metadata for a managed file (cold-start input). */
+  getManagedMeta(guid: string): PersistedStateMeta | undefined {
+    return this._managedMetaCache.get(guid);
+  }
 
-    // Already waking — nothing to do
-    if (this._wakingDocs.has(request.guid)) {
-      return;
-    }
+  /** The path at which this identity's merge record was last persisted. */
+  getPersistedPath(guid: string): string | undefined {
+    return (this._stateMetaCache.get(guid) ?? this._managedMetaCache.get(guid))?.path;
+  }
 
-    this._wakeQueue.push(request);
-    this.sortWakeQueue();
-    this._updateWakeQueueMetrics();
-    this.processWakeQueue();
+  /**
+   * Refresh the managed-file caches from a freshly persisted record,
+   * projected into the same lightweight meta shape the cold-start bulk
+   * load produces. Without this, server-head comparisons for a
+   * re-hibernated file run against its startup-era snapshot forever.
+   */
+  refreshManagedRecord(state: PersistedCanvasState): void {
+    if (this.destroyed) return;
+    this._managedMetaCache.set(state.guid, {
+      kind: 'canvas',
+      guid: state.guid,
+      path: state.path,
+      folder: state.folder,
+      lcaMeta: state.lca
+        ? { meta: { hash: state.lca.hash, mtime: state.lca.mtime } }
+        : null,
+      disk: state.disk,
+      localSnapshot: state.localSnapshot ?? null,
+      lastStatePath: state.lastStatePath as PersistedStateMeta['lastStatePath'],
+      hasFork: false,
+      persistedAt: state.persistedAt,
+    });
+    this._localSnapshotCache.set(state.guid, state.localSnapshot ?? null);
+  }
+
+  enqueueWake(request: WakeRequest): void {
+    this.residency.enqueueWake(request);
   }
 
   /**
@@ -979,39 +1019,21 @@ export class MergeManager {
    * Drains the hibernation buffer into the HSM immediately.
    * Does NOT connect a provider — the caller (Document.acquireLock) handles that.
    *
-   * @param guid - Document GUID
-   * @param remoteDoc - The lazily-created remote YDoc to attach
+   * With `{ lease: true }` the wake also takes a warm lease and returns its
+   * release handle: until released, hibernate() and LRU eviction defer, so a
+   * background operation's localDoc cannot be destroyed mid-pipeline.
    */
-  wake(guid: string, remoteDoc: Y.Doc): void {
-    if (this.destroyed) return;
-
-    const doc = this._getDocument(guid);
-    const hsm = doc?.hsm;
-    if (!hsm) return;
-    const currentState = this.getHibernationState(guid);
-    if (currentState === 'active') return;
-
-    // Recreate localDoc destroyed during hibernation
-    hsm.ensureLocalDocForIdle();
-
-    // Attach remoteDoc to HSM
-    hsm.setRemoteDoc(remoteDoc);
-
-    // Drain buffered updates into the HSM
-    const buffered = this._hibernationBuffer.get(guid);
-    if (buffered) {
-      hsm.send({ type: 'REMOTE_UPDATE', update: buffered });
-      this._hibernationBuffer.delete(guid);
+  wake(guid: string, remoteDoc: Y.Doc): void;
+  wake(guid: string, remoteDoc: Y.Doc, options: { lease: true }): () => void;
+  wake(
+    guid: string,
+    remoteDoc: Y.Doc,
+    options?: { lease: true },
+  ): (() => void) | void {
+    if (options?.lease) {
+      return this.residency.wake(guid, remoteDoc, options);
     }
-
-    // Remove from wake queue if present
-    this._wakeQueue = this._wakeQueue.filter(r => r.guid !== guid);
-
-    if (currentState === 'hibernated') {
-      this._hibernationState.set(guid, 'cached');
-    }
-    this.resetHibernateTimer(guid);
-    this._updateWakeQueueMetrics();
+    this.residency.wake(guid, remoteDoc);
   }
 
   /**
@@ -1019,38 +1041,7 @@ export class MergeManager {
    * The HSM stays alive with cached state vectors — no YDocs in memory.
    */
   hibernate(guid: string): void {
-    if (this.destroyed) return;
-
-    const currentState = this.getHibernationState(guid);
-    if (currentState === 'hibernated') return;
-    if (currentState === 'active') return; // Never hibernate active docs
-
-    const doc = this._getDocument(guid);
-
-    // Tear down any idle-mode provider integration before destroying docs
-    doc?.destroyIdleProviderIntegration();
-
-    const hsm = doc?.hsm;
-    if (hsm) {
-      // If an async invoke (idle-merge, fork-reconcile) is running, defer
-      // hibernation so the work can finish rather than aborting mid-merge.
-      if (hsm.getActiveInvoke()) {
-        this.resetHibernateTimer(guid);
-        return;
-      }
-      hsm.prepareForHibernate();
-      hsm.setRemoteDoc(null);
-      // destroyLocalDoc() nulls out references synchronously, then does
-      // async IDB cleanup on the captured refs. Fire-and-forget is safe
-      // because wake → ensureLocalDocForIdle() creates fresh instances.
-      trackAsyncCleanup(hsm.destroyLocalDoc());
-    }
-
-    this.clearHibernateTimer(guid);
-    this.removeFromWarmLRU(guid);
-    this._hibernationState.set(guid, 'hibernated');
-    this._updateWakeQueueMetrics();
-    this.processWakeQueue();
+    this.residency.hibernate(guid);
   }
 
   // ===========================================================================
@@ -1063,105 +1054,6 @@ export class MergeManager {
    */
   getLCAMeta(guid: string): LCAMeta | null {
     return this._lcaCache.get(guid) ?? null;
-  }
-
-  /**
-   * Derive a local state vector from cached snapshot metadata.
-   * Used during HSM registration where Yjs still requires state-vector bytes.
-   */
-  getLocalStateVector(guid: string): Uint8Array | null {
-    const cachedSnapshot = this._localSnapshotCache.get(guid);
-    if (cachedSnapshot) {
-      return stateVectorFromPersistedSnapshot(cachedSnapshot);
-    }
-    return this._legacyLocalStateVectorCache.get(guid) ?? null;
-  }
-
-  /**
-   * Update LCA in cache and persist to storage.
-   * HSMs should call this instead of emitting PERSIST_STATE effect.
-   *
-   * @param guid - Document GUID
-   * @param lca - New LCA state, or null to clear
-   */
-  async setLCA(guid: string, lca: LCAState | null): Promise<void> {
-    if (lca?.contents === null) {
-      this._lcaCache.set(guid, lcaToMeta(lca));
-      return;
-    }
-    const fullLca = lca as (LCAState & { contents: string }) | null;
-    const doc = this._getDocument(guid);
-    const hsm = doc?.hsm;
-    const localDoc = hsm?.getLocalDoc() ?? null;
-    hsm?.captureLocalHeadForPersistence();
-    const localHead = hsm?.getLocalHeadForPersistence() ?? {
-      localSnapshot: null,
-      localStateVector: null,
-    };
-    const lcaSnapshot = fullLca?.snapshot ??
-      (fullLca && localDoc?.getText('contents').toString() === fullLca.contents
-        ? localHead.localSnapshot ?? undefined
-        : undefined);
-    const lcaForPersistence = fullLca && lcaSnapshot
-      ? { ...fullLca, snapshot: lcaSnapshot }
-      : fullLca;
-
-    // Update cache with metadata only (no contents string)
-    this._lcaCache.set(guid, lcaForPersistence
-      ? lcaToMeta(lcaForPersistence)
-      : null
-    );
-
-    // Persist to storage via the onEffect callback
-    // The integration layer handles actual IndexedDB writes
-    if (hsm && this.onEffect) {
-      const { localSnapshot, localStateVector } = localHead;
-      const fork = hsm.state.fork;
-      const forkLocalSnapshot = fork?.localSnapshot;
-      const forkRemoteSnapshot = fork?.remoteSnapshot;
-      const persistedState: PersistedMergeState = {
-        guid,
-        path: hsm.state.path,
-        lca: lcaForPersistence
-          ? {
-              contents: lcaForPersistence.contents,
-              hash: lcaForPersistence.meta.hash,
-              mtime: lcaForPersistence.meta.mtime,
-              ...(lcaForPersistence.snapshot
-                ? { snapshot: lcaForPersistence.snapshot }
-                : { stateVector: lcaForPersistence.stateVector }),
-            }
-          : null,
-        disk: hsm.state.disk,
-        localSnapshot,
-        ...(!localSnapshot && localStateVector
-          ? { localStateVector }
-          : {}),
-        lastStatePath: hsm.state.statePath,
-        deferredConflict: hsm.state.deferredConflict,
-        fork: fork
-          ? {
-              base: fork.base,
-              ...(forkLocalSnapshot
-                ? { localSnapshot: forkLocalSnapshot }
-                : { localStateVector: fork.localStateVector }),
-              ...(forkRemoteSnapshot
-                ? { remoteSnapshot: forkRemoteSnapshot }
-                : { remoteStateVector: fork.remoteStateVector }),
-              origin: fork.origin,
-              created: fork.created,
-              captureMark: fork.captureMark,
-            }
-          : null,
-        persistedAt: this.timeProvider.now(),
-      };
-
-      this.onEffect(guid, {
-        type: 'PERSIST_STATE',
-        guid,
-        state: persistedState,
-      });
-    }
   }
 
   // ===========================================================================
@@ -1207,15 +1099,16 @@ export class MergeManager {
         return;
       }
       for (const state of allMeta) {
+        // Managed-file records (kind-discriminated) feed the managed meta
+        // cache and the local-head cache — server-head comparisons work
+        // for hibernated files — but never the document caches.
+        if (state.kind === 'canvas') {
+          this._managedMetaCache.set(state.guid, state);
+          this._localSnapshotCache.set(state.guid, state.localSnapshot ?? null);
+          continue;
+        }
         this._stateMetaCache.set(state.guid, state);
         this._lcaCache.set(state.guid, state.lcaMeta);
-
-        // Cache snapshots as the canonical local head. State vectors are only
-        // retained for records written before snapshots were persisted.
-        this._legacyLocalStateVectorCache.set(
-          state.guid,
-          state.localSnapshot ? null : state.localStateVector ?? null
-        );
         this._localSnapshotCache.set(state.guid, state.localSnapshot ?? null);
       }
     }
@@ -1229,7 +1122,7 @@ export class MergeManager {
    * Check if an HSM is currently in active mode (lock acquired).
    */
   isActive(guid: string): boolean {
-    return this.activeDocs.has(guid);
+    return this.residency.isActive(guid);
   }
 
   /**
@@ -1237,12 +1130,8 @@ export class MergeManager {
    * Used by Document.acquireLock() after sending ACQUIRE_LOCK directly.
    */
   markActive(guid: string): void {
-    this.activeDocs.add(guid);
-    this._hibernationState.set(guid, 'active');
-    this.clearHibernateTimer(guid);
-    this.removeFromWarmLRU(guid);
+    this.residency.markActive(guid);
     this.loadFullStateForActiveEntry(guid);
-    this._updateWakeQueueMetrics();
   }
 
   private loadFullStateForActiveEntry(guid: string): void {
@@ -1254,16 +1143,13 @@ export class MergeManager {
     this._activeStateLoads.add(guid);
     loadStateFn(guid).then((state) => {
       this._activeStateLoads.delete(guid);
-      if (this.destroyed || !this.activeDocs.has(guid) || this._getDocument(guid)?.hsm !== hsm) return;
+      if (this.destroyed || !this.residency.isActive(guid) || this._getDocument(guid)?.hsm !== hsm) return;
 
       hsm.send({
         type: 'PERSISTENCE_LOADED',
         lca: restorePersistedLCA(state?.lca ?? null),
         disk: state?.disk ?? null,
         localSnapshot: state?.localSnapshot ?? null,
-        localStateVector: state?.localSnapshot
-          ? null
-          : state?.localStateVector ?? null,
         deferredConflict: state?.deferredConflict,
         fork: restorePersistedFork(state?.fork ?? null),
       });
@@ -1309,10 +1195,15 @@ export class MergeManager {
       if (statePath === 'loading') {
         if (activeGuids.has(guid)) {
           hsm.send({ type: 'SET_MODE_ACTIVE' });
-        } else {
+        } else if (!this._pendingPersistenceLoads.has(guid)) {
+          // A document whose state read is still in flight already has an
+          // idle mode determination queued behind it, sent the moment the
+          // record arrives. Sending one now only decides the mode earlier,
+          // out of order with the record — so leave it in `loading` and let
+          // the load path settle it with the record in hand.
           hsm.send({ type: 'SET_MODE_IDLE' });
         }
-      } else if (statePath.startsWith('active.') && !activeGuids.has(guid) && !this.activeDocs.has(guid)) {
+      } else if (statePath.startsWith('active.') && !activeGuids.has(guid) && !this.residency.isActive(guid)) {
         // HSM is in active mode but no editor is open and MergeManager doesn't
         // consider it active. This can happen when a stale ACQUIRE_LOCK arrives
         // (e.g., from a race between async acquireLock and sync releaseLock).
@@ -1334,22 +1225,26 @@ export class MergeManager {
     if (!hsm) return;
 
     // Only send RELEASE_LOCK if currently active
-    if (this.activeDocs.has(guid)) {
+    if (this.residency.isActive(guid)) {
       hsm.send({ type: 'RELEASE_LOCK' });
-      this.activeDocs.delete(guid);
+      // The editor session ends at RELEASE_LOCK: drop the guid from the
+      // active set immediately so deferred disconnects and folder-reconnect
+      // checks do not observe a live session for the entire cleanup drain.
+      this.residency.releaseActive(guid);
       // Wait for cleanup to complete (IndexedDB writes)
-      await trackPromise(`awaitCleanup:${guid}`, hsm.awaitCleanup());
+      try {
+        await trackPromise(`awaitCleanup:${guid}`, hsm.awaitCleanup());
+      } catch (error) {
+        if (hsm.isDestroyed()) return;
+        throw error;
+      }
     }
 
-    if (this.destroyed) return;
+    if (this.destroyed || hsm.isDestroyed() || doc?.hsm !== hsm) return;
 
-    // HSM stays alive in idle.* state
-    // Sync status preserved
-    // Transition to cached — hibernate timer will eventually move to hibernated
-    this._hibernationState.set(guid, 'cached');
-    this.touchWarmLRU(guid);
-    this.resetHibernateTimer(guid);
-    this._updateWakeQueueMetrics();
+    // HSM stays alive in idle.* state; sync status preserved. Cached —
+    // the hibernate countdown will eventually move it to hibernated.
+    this.residency.markCached(guid);
   }
 
   /**
@@ -1358,6 +1253,26 @@ export class MergeManager {
    * If warm/active, forwards directly to the HSM.
    */
   handleRemoteUpdate(guid: string, update: Uint8Array): void {
+    const managed = this.residency.getManagedFile(guid);
+    if (managed) {
+      const managedUpdateError = validateUpdate(update);
+      if (managedUpdateError) {
+        this._error(`Dropping invalid remote update for ${guid} (${update.byteLength} bytes): ${managedUpdateError}`);
+        return;
+      }
+      if (!managed.isWarm()) {
+        this.enqueueWake({
+          guid,
+          priority: WakePriority.REMOTE_UPDATE,
+          update,
+        });
+        return;
+      }
+      managed.applyRemoteUpdate(update);
+      this.residency.touchWarm(guid);
+      return;
+    }
+
     const doc = this._getDocument(guid);
     const hsm = doc?.hsm;
     if (!hsm) return; // Document not found or no HSM - ignore
@@ -1384,9 +1299,8 @@ export class MergeManager {
     hsm.send({ type: 'REMOTE_UPDATE', update });
 
     // Touch LRU and reset hibernate timer if warm
-    if (this.isLoaded(state) && state !== 'active') {
-      this.touchWarmLRU(guid);
-      this.resetHibernateTimer(guid);
+    if (this.residency.isLoaded(state) && state !== 'active') {
+      this.residency.touchWarm(guid);
     }
   }
 
@@ -1408,17 +1322,21 @@ export class MergeManager {
       if (structClassification === 'gap') {
         return 'gap';
       }
-
-      const appliedUpdate = this._appliedRemoteUpdate.get(guid);
-      if (appliedUpdate) {
-        const appliedSnapshot = snapshotFromUpdate(appliedUpdate);
-        return snapshotContainsUpdate(appliedSnapshot, update) ? 'stale' : 'apply';
+      if (structClassification === 'apply') {
+        return 'apply';
       }
 
-      // When only an applied SV is available, we can still drop clearly stale
-      // struct-only updates. Delete-bearing updates remain conservatively
-      // applicable because SVs do not encode delete sets.
-      if (structClassification === 'stale' && !updateHasDeleteSet(update)) {
+      // Struct-stale: novel tombstones are the only thing left that could
+      // make this update applicable. With a delete-set baseline the check
+      // is exact and O(update); without one, delete-bearing updates remain
+      // conservatively applicable because SVs do not encode delete sets.
+      const appliedDS = this._appliedRemoteDS.get(guid);
+      if (appliedDS) {
+        return deleteSetContains(appliedDS, decodeUpdateDeleteSet(update))
+          ? 'stale'
+          : 'apply';
+      }
+      if (!updateHasDeleteSet(update)) {
         return 'stale';
       }
 
@@ -1430,8 +1348,8 @@ export class MergeManager {
 
 
   /**
-   * After successfully applying an incremental update, merge its per-client
-   * clocks into the applied remote SV (taking the max for each client).
+   * After successfully applying an incremental update, advance the applied
+   * remote SV through every run of the update that follows on from it.
    */
   advanceAppliedRemoteUpdate(guid: string, update: Uint8Array): void {
     let applied = this._appliedRemoteSV.get(guid);
@@ -1441,17 +1359,14 @@ export class MergeManager {
     }
 
     try {
-      const updateSVBytes = Y.encodeStateVectorFromUpdate(update);
-      const updateSV = Y.decodeStateVector(updateSVBytes);
+      advanceSVByUpdate(applied, update);
 
-      for (const [clientId, clock] of updateSV) {
-        const existing = applied.get(clientId) ?? 0;
-        applied.set(clientId, Math.max(existing, clock));
-      }
-
-      const appliedUpdate = this._appliedRemoteUpdate.get(guid);
-      if (appliedUpdate) {
-        this._appliedRemoteUpdate.set(guid, Y.mergeUpdates([appliedUpdate, update]));
+      const appliedDS = this._appliedRemoteDS.get(guid);
+      if (appliedDS) {
+        this._appliedRemoteDS.set(
+          guid,
+          mergeDecodedDeleteSets(appliedDS, decodeUpdateDeleteSet(update)),
+        );
       }
     } catch {
       // Parse failure — leave applied baseline unchanged
@@ -1467,259 +1382,73 @@ export class MergeManager {
     try {
       const svBytes = Y.encodeStateVectorFromUpdate(update);
       const sv = Y.decodeStateVector(svBytes);
+      const ds = decodeUpdateDeleteSet(update);
       this._appliedRemoteSV.set(guid, sv);
-      this._appliedRemoteUpdate.set(guid, update);
+      this._appliedRemoteDS.set(guid, ds);
     } catch {
       // Parse failure — remove the applied baseline so next event falls back
       // to HTTP keyframe fetch.
       this._appliedRemoteSV.delete(guid);
-      this._appliedRemoteUpdate.delete(guid);
+      this._appliedRemoteDS.delete(guid);
     }
   }
 
   /**
-   * Record the server-advertised head directly from raw state vector bytes.
-   * This is reconnect metadata only. It must not be used to decide whether an
-   * incremental payload is stale because SVs do not encode delete sets and do
-   * not prove local application.
+   * Register a guid's sync machine for server-head routing. Returns the
+   * identity-guarded unsubscriber: a newer machine registered for the same
+   * guid is never removed by a retiring one's teardown.
    */
-  seedServerAdvertisedSVFromBytes(guid: string, svBytes: Uint8Array): void {
-    try {
-      const sv = Y.decodeStateVector(svBytes);
-      this._serverAdvertisedHeads.set(guid, {
-        kind: 'stateVector',
-        stateVector: sv,
-      });
-    } catch {
-      this._serverAdvertisedHeads.delete(guid);
-    }
+  registerSyncMachine(guid: string, machine: SyncMachine): () => void {
+    this._syncMachines.set(guid, machine);
+    return () => {
+      if (this._syncMachines.get(guid) === machine) {
+        this._syncMachines.delete(guid);
+      }
+    };
   }
 
   /**
-   * Record the server-advertised head directly from raw Yjs snapshot bytes.
-   * Snapshot advertisements retain delete-set information, so queueing hints
-   * can detect delete-only remote changes when a local snapshot is available.
+   * Route a batch of server heads to their machines. A warm machine gets
+   * the signal directly and compares against its own basis; a cold machine
+   * is consulted through compareServerHead first — a head it is already
+   * current with causes no signal and no wake. Otherwise the signal is
+   * delivered (the machine acts from its shell or pockets the head), and a
+   * machine left holding pocketed work is woken through the hibernation
+   * substrate to act on it.
    */
-  seedServerAdvertisedSnapshotFromBytes(guid: string, snapshotBytes: Uint8Array): void {
-    try {
-      Y.decodeSnapshot(snapshotBytes);
-      const snapshot = { snapshot: snapshotBytes };
-      this._serverAdvertisedHeads.set(guid, {
-        kind: 'snapshot',
-        snapshot,
-      });
-    } catch {
-      this._serverAdvertisedHeads.delete(guid);
-    }
-  }
-
-  seedServerAdvertisedHeadFromBytes(
-    guid: string,
-    head: { stateVector?: Uint8Array; snapshot?: Uint8Array },
+  serverHeadsReceived(
+    heads: Iterable<{ guid: string; snapshot: Uint8Array }>,
   ): void {
-    if (head.snapshot) {
-      this.seedServerAdvertisedSnapshotFromBytes(guid, head.snapshot);
-      return;
-    }
-    if (head.stateVector) {
-      this.seedServerAdvertisedSVFromBytes(guid, head.stateVector);
-      return;
-    }
-    this._serverAdvertisedHeads.delete(guid);
-  }
+    if (this.destroyed) return;
+    for (const { guid, snapshot } of heads) {
+      const machine = this._syncMachines.get(guid);
+      if (!machine) continue;
 
-  /**
-   * Return true when the folder subdoc index says the server has operations
-   * newer than the local state we know about. This is only a transport hint:
-   * state vectors do not encode delete sets, so callers should use it to
-   * decide whether to connect a provider, not to declare convergence.
-   */
-  isServerAdvertisedRemoteAhead(guid: string): boolean {
-    const advertised = this._serverAdvertisedHeads.get(guid);
-    if (!advertised) return false;
+      let head: YjsSnapshot;
+      try {
+        // Re-encoding gives map entries the same stable order as local
+        // snapshots, so exact matches take the byte-equality fast path.
+        head = { snapshot: Y.encodeSnapshot(Y.decodeSnapshot(snapshot)) };
+      } catch {
+        continue;
+      }
 
-    if (advertised.kind === 'snapshot') {
-      const localSnapshot = this.getKnownLocalSnapshot(guid);
-      if (localSnapshot) {
-        try {
-          return snapshotIsAhead(advertised.snapshot, localSnapshot);
-        } catch {
-          return true;
-        }
+      const warm = this.residency.isLoaded(this.getHibernationState(guid));
+      if (!warm && machine.compareServerHead(head) === "current") {
+        // Provably current: no signal and no wake, but the machine keeps
+        // the head so later sweeps skip this file instead of re-proving.
+        machine.noteServerHead(head);
+        continue;
+      }
+
+      machine.send({ type: "SERVER_AHEAD", head });
+
+      // A machine that could not act pocketed the head; wake it so the
+      // pocket drains. One that acted from its shell needs no wake.
+      if (!warm && machine.getWorkState().workPending) {
+        this.enqueueWake({ guid, priority: WakePriority.REMOTE_UPDATE });
       }
     }
-
-    const localSVBytes = this.getKnownLocalStateVector(guid);
-    const advertisedSV = advertisedStateVector(advertised);
-    if (!localSVBytes) {
-      return advertisedSV.size > 0 ||
-        (advertised.kind === 'snapshot' && snapshotHasDeleteSet(advertised.snapshot));
-    }
-
-    try {
-      const localSV = decodeSV(localSVBytes);
-      if (svIsAhead(advertisedSV, localSV)) {
-        return true;
-      }
-      return advertised.kind === 'snapshot' &&
-        snapshotHasDeleteSet(advertised.snapshot) &&
-        svEqual(advertisedSV, localSV);
-    } catch {
-      return true;
-    }
-  }
-
-  /**
-   * Return true when the folder subdoc index has advertised a server head and
-   * it matches known local state. This is a queueing hint for folder-wide sync:
-   * snapshots are compared with delete sets when available, while state-vector
-   * entries remain state-vector-only compatibility metadata.
-   */
-  isServerAdvertisedInSync(guid: string, localSnapshotBytes?: Uint8Array): boolean {
-    const advertised = this._serverAdvertisedHeads.get(guid);
-    if (!advertised) return false;
-
-    if (advertised.kind === 'snapshot') {
-      const localSnapshot = localSnapshotBytes
-        ? { snapshot: localSnapshotBytes }
-        : this.getKnownLocalSnapshot(guid);
-      if (localSnapshot) {
-        try {
-          return snapshotsEqual(advertised.snapshot, localSnapshot);
-        } catch {
-          return false;
-        }
-      }
-    }
-
-    const localSVBytes = localSnapshotBytes
-      ? stateVectorFromPersistedSnapshot(localSnapshotBytes)
-      : this.getKnownLocalStateVector(guid);
-    if (!localSVBytes) return false;
-
-    try {
-      const advertisedSV = advertisedStateVector(advertised);
-      if (!svEqual(advertisedSV, decodeSV(localSVBytes))) {
-        return false;
-      }
-      return advertised.kind === 'stateVector' || !snapshotHasDeleteSet(advertised.snapshot);
-    } catch {
-      return false;
-    }
-  }
-
-  isServerAdvertisedOutOfSync(guid: string, localSnapshotBytes?: Uint8Array): boolean {
-    if (!this._serverAdvertisedHeads.has(guid)) return false;
-    return !this.isServerAdvertisedInSync(guid, localSnapshotBytes);
-  }
-
-  getRemoteDocSeedUpdateFromLocalDoc(guid: string, localDoc: Y.Doc): Uint8Array | null {
-    const advertised = this._serverAdvertisedHeads.get(guid);
-    if (advertised?.kind !== 'snapshot') return null;
-
-    let localSnapshot: YjsSnapshot;
-    try {
-      localSnapshot = snapshotFromDoc(localDoc);
-    } catch {
-      return null;
-    }
-
-    try {
-      if (snapshotContains(advertised.snapshot, localSnapshot)) {
-        return Y.encodeStateAsUpdate(localDoc);
-      }
-      if (!snapshotContains(localSnapshot, advertised.snapshot)) {
-        return null;
-      }
-    } catch {
-      return null;
-    }
-
-    return this.createUpdateForAdvertisedSnapshot(localDoc, advertised.snapshot);
-  }
-
-  private createUpdateForAdvertisedSnapshot(
-    sourceDoc: Y.Doc,
-    advertisedSnapshot: YjsSnapshot,
-  ): Uint8Array | null {
-    const originDoc = new Y.Doc({ gc: false });
-    let restoredDoc: Y.Doc | null = null;
-    try {
-      Y.applyUpdate(originDoc, Y.encodeStateAsUpdate(sourceDoc));
-      restoredDoc = Y.createDocFromSnapshot(
-        originDoc,
-        Y.decodeSnapshot(advertisedSnapshot.snapshot),
-      );
-      if (!snapshotsEqual(snapshotFromDoc(restoredDoc), advertisedSnapshot)) {
-        return null;
-      }
-      return Y.encodeStateAsUpdate(restoredDoc);
-    } catch {
-      return null;
-    } finally {
-      restoredDoc?.destroy();
-      originDoc.destroy();
-    }
-  }
-
-  private getKnownLocalSnapshot(guid: string): YjsSnapshot | null {
-    const localDoc = this._getDocument(guid)?.hsm?.getLocalDoc();
-    if (!localDoc) {
-      const cachedSnapshot = this._localSnapshotCache.get(guid) ??
-        this._lcaCache.get(guid)?.snapshot;
-      return cachedSnapshot ? { snapshot: cachedSnapshot } : null;
-    }
-
-    try {
-      return snapshotFromDoc(localDoc);
-    } catch {
-      return null;
-    }
-  }
-
-  private getKnownLocalStateVector(guid: string): Uint8Array | null {
-    const hsm = this._getDocument(guid)?.hsm;
-    const hsmStateVector = hsm?.state.localStateVector;
-    if (hsmStateVector) return hsmStateVector;
-
-    const cachedStateVector = this.getLocalStateVector(guid);
-    if (cachedStateVector) return cachedStateVector;
-
-    const lcaMeta = this._lcaCache.get(guid);
-    if (!lcaMeta) return null;
-    return stateVectorFromSnapshotOrLegacy(
-      lcaMeta.snapshot,
-      lcaMeta.stateVector,
-    );
-  }
-
-  /**
-   * Clear the server-advertised reconnect metadata for all documents. The
-   * applied remote baseline is preserved across reconnects because it reflects
-   * what this vault has already incorporated locally.
-   */
-  clearServerAdvertisedSVs(): void {
-    this._serverAdvertisedHeads.clear();
-  }
-
-  /**
-   * Determine if DISK_CHANGED event should be sent based on current vs new disk state.
-   * Returns true if disk state has changed, false if unchanged.
-   */
-  private shouldSendDiskChanged(
-    currentDisk: { hash: string; mtime: number } | null,
-    newDiskState: { mtime: number; hash: string }
-  ): boolean {
-    // No current disk state - always send
-    if (!currentDisk) return true;
-
-    // Compare mtime first (fast check)
-    if (currentDisk.mtime !== newDiskState.mtime) return true;
-
-    // Compare hash as fallback (handles clock skew edge cases)
-    if (currentDisk.hash !== newDiskState.hash) return true;
-
-    return false;
   }
 
   /**
@@ -1740,10 +1469,7 @@ export class MergeManager {
     if (this.destroyed) return;
     this.destroyed = true;
 
-    // Clear all hibernate timers
-    for (const [guid] of this._hibernateTimers) {
-      this.clearHibernateTimer(guid);
-    }
+    this.residency.destroy();
 
     // Unsubscribe from all HSM effect subscriptions
     for (const unsub of this._hsmUnsubs.values()) {
@@ -1751,203 +1477,37 @@ export class MergeManager {
     }
     this._hsmUnsubs.clear();
 
-    this.activeDocs.clear();
     this._syncStatus.clear();
-    this._hibernationState.clear();
-    this._hibernationBuffer.clear();
     this._stateMetaCache.clear();
     this._lcaCache.clear();
-    this._legacyLocalStateVectorCache.clear();
     this._localSnapshotCache.clear();
     this._appliedRemoteSV.clear();
-    this._appliedRemoteUpdate.clear();
-    this._serverAdvertisedHeads.clear();
-    this._wakeQueue.length = 0;
-    this._wakingDocs.clear();
+    this._appliedRemoteDS.clear();
+    this._syncMachines.clear();
     this._activeStateLoads.clear();
-    this._warmLRU.clear();
-    this._updateWakeQueueMetrics();
+    this._pendingPersistenceLoads.clear();
+    this._managedMetaCache.clear();
+    this._conflictProviders.clear();
+    // Per-document teardown suppresses metric refreshes after beginShutdown;
+    // publish the cleared state once after every tracked collection is empty.
+    this.residency.updateMetrics(true);
 
     // These callbacks close over SharedFolder and related plugin services.
     // Clear them so a retained MergeManager shell does not pin the folder graph.
-    this._getVaultId = null as any;
-    this._getDocument = null as any;
-    this.timeProvider = null as any;
+    this._getVaultId = null as unknown as typeof this._getVaultId;
+    this._getDocument = null as unknown as typeof this._getDocument;
+    this.timeProvider = null as unknown as typeof this.timeProvider;
     this.hashFn = undefined;
     this.loadAllStates = undefined;
     this.onEffect = undefined;
     this.getDiskState = undefined;
     this.loadState = undefined;
-    this.createPersistence = null as any;
+    this.persistStateBarrier = undefined;
+    this.createPersistence = null as unknown as typeof this.createPersistence;
     this.getPersistenceMetadata = undefined;
     this._yaml = null;
     this._onTransition = undefined;
     this._transitionListeners.clear();
-  }
-
-  // ===========================================================================
-  // Hibernation Internals
-  // ===========================================================================
-
-  /**
-   * Buffer a raw update for a hibernated document.
-   * Uses Y.mergeUpdates to compact multiple updates into one blob.
-   */
-  private bufferUpdate(guid: string, update: Uint8Array): void {
-    const existing = this._hibernationBuffer.get(guid);
-    if (existing) {
-      this._hibernationBuffer.set(guid, Y.mergeUpdates([existing, update]));
-    } else {
-      this._hibernationBuffer.set(guid, update);
-    }
-  }
-
-  /**
-   * Reset (or start) the hibernate timer for a warm document.
-   * When the timer fires, the document transitions warm → hibernated.
-   */
-  private resetHibernateTimer(guid: string): void {
-    this.clearHibernateTimer(guid);
-    if (this.shuttingDown || this.destroyed) return;
-    const timerId = this.timeProvider.setTimeout(() => {
-      this._hibernateTimers.delete(guid);
-      // Only hibernate if still loaded but not active
-      const s = this.getHibernationState(guid);
-      if (s === 'working' || s === 'cached') {
-        this.hibernate(guid);
-      }
-    }, this._hibernateTimeoutMs);
-    this._hibernateTimers.set(guid, timerId);
-  }
-
-  /**
-   * Clear the hibernate timer for a document.
-   */
-  private clearHibernateTimer(guid: string): void {
-    const timerId = this._hibernateTimers.get(guid);
-    if (timerId !== undefined) {
-      this.timeProvider.clearTimeout(timerId);
-      this._hibernateTimers.delete(guid);
-    }
-  }
-
-  /**
-   * Touch a document in the warm LRU cache (move to most-recent position).
-   * Resets the hibernate timer since the doc is actively receiving updates.
-   */
-  private touchWarmLRU(guid: string): void {
-    if (this.destroyed || !this.timeProvider) {
-      return;
-    }
-    this._warmLRU.delete(guid);
-    this._warmLRU.set(guid, this.timeProvider.now());
-  }
-
-  /**
-   * Remove a document from the warm LRU cache.
-   */
-  private removeFromWarmLRU(guid: string): void {
-    this._warmLRU.delete(guid);
-  }
-
-  /**
-   * Evict the least recently used warm doc to free a slot.
-   * Skips docs with active async invokes (they shouldn't be interrupted).
-   * Returns true if a slot was freed.
-   */
-  private evictLRU(): boolean {
-    for (const [guid] of this._warmLRU) {
-      const doc = this._getDocument(guid);
-      const hsm = doc?.hsm;
-      // Skip docs with in-flight async work
-      if (hsm?.getActiveInvoke()) continue;
-      // Skip active docs (shouldn't be in LRU, but guard anyway)
-      if (this.getHibernationState(guid) === 'active') continue;
-      this.hibernate(guid);
-      return true;
-    }
-    return false;
-  }
-
-  /**
-   * Sort the wake queue by priority (lower number = higher priority).
-   */
-  private sortWakeQueue(): void {
-    this._wakeQueue.sort((a, b) => a.priority - b.priority);
-  }
-
-  /**
-   * Process the wake queue with bounded concurrency.
-   * Wakes documents in priority order, up to maxConcurrentWarm.
-   */
-  private processWakeQueue(): void {
-    if (this._isProcessingWakeQueue || this.destroyed) return;
-    this._isProcessingWakeQueue = true;
-
-    try {
-      while (this._wakeQueue.length > 0 && this._wakingDocs.size < this._maxConcurrentWarm) {
-        // Count currently warm (non-active) documents
-        let warmCount = 0;
-        for (const [, state] of this._hibernationState) {
-          if (state === 'working') warmCount++;
-        }
-
-        // Check concurrency limit (warm + currently waking)
-        if (warmCount + this._wakingDocs.size >= this._maxConcurrentWarm) {
-          // Try to evict the least recently used warm doc to free a slot
-          if (!this.evictLRU()) {
-            break; // All warm docs have active invokes — can't evict
-          }
-          continue; // Slot freed — re-check counts on next iteration
-        }
-
-        const request = this._wakeQueue.shift()!;
-        const currentState = this.getHibernationState(request.guid);
-
-        // Skip if already warm/active
-        if (currentState !== 'hibernated') continue;
-
-        const doc = this._getDocument(request.guid);
-        const hsm = doc?.hsm;
-        if (!hsm) continue;
-
-        this._wakingDocs.add(request.guid);
-
-        // Recreate localDoc destroyed during hibernation
-        hsm.ensureLocalDocForIdle();
-
-        // Background wake: drain buffer and mark warm.
-        // When buffered remote updates exist, attach a remoteDoc so the
-        // HSM can read remote content during three-way merge. Without this,
-        // the REMOTE_UPDATE action drops the data and conflicts show empty "theirs".
-        const buffered = this._hibernationBuffer.get(request.guid);
-        if (buffered) {
-          const remoteDoc = doc.ensureRemoteDoc();
-          hsm.setRemoteDoc(remoteDoc);
-          hsm.send({ type: 'REMOTE_UPDATE', update: buffered });
-          this._hibernationBuffer.delete(request.guid);
-        }
-
-        this._hibernationState.set(request.guid, 'working');
-        this.touchWarmLRU(request.guid);
-        this.resetHibernateTimer(request.guid);
-        this._wakingDocs.delete(request.guid);
-
-        // Connect provider if requested (for fork reconciliation)
-        if (request.connect) {
-          doc.connectForForkReconcile?.().catch(() => {});
-        }
-      }
-    } finally {
-      this._isProcessingWakeQueue = false;
-    }
-    this._updateWakeQueueMetrics();
-  }
-
-  private _updateWakeQueueMetrics(): void {
-    const stats = this.getWakeQueueStats();
-    metrics.setWakeQueueSlots(this._folderGuid, stats.used, stats.pending, stats.total);
-    metrics.setHSMDocumentsByState(this._folderGuid, this.getHibernationStateCounts());
   }
 
   // ===========================================================================
@@ -1960,6 +1520,13 @@ export class MergeManager {
   private handleHSMEffect(guid: string, effect: MergeEffect): void {
     // Skip effects during/after destruction to avoid PostOffice teardown errors
     if (this.destroyed) return;
+
+    // Shutdown drives every HSM through its terminal states, emitting a
+    // status change per document. Nothing consumes sync status while the
+    // plugin is unloading, and forwarding thousands of these to logging and
+    // observers stalls unload for seconds in large folders. Cleanup effects
+    // (PERSIST_STATE, SYNC_TO_REMOTE, WRITE_DISK) still flow.
+    if (this.shuttingDown && effect.type === 'STATUS_CHANGED') return;
 
     // Forward to external handler
     if (this.onEffect) {
@@ -1979,12 +1546,10 @@ export class MergeManager {
         this._stateMetaCache.set(guid, {
           guid,
           path: effect.state.path,
+          folder: effect.state.folder,
           lcaMeta: restoredLCA ? lcaToMeta(restoredLCA) : null,
           disk: effect.state.disk,
           localSnapshot: effect.state.localSnapshot ?? null,
-          ...(!effect.state.localSnapshot
-            ? { localStateVector: effect.state.localStateVector ?? null }
-            : {}),
           lastStatePath: effect.state.lastStatePath,
           deferredConflict: effect.state.deferredConflict,
           hasFork: !!effect.state.fork,
@@ -1998,12 +1563,6 @@ export class MergeManager {
           this._lcaCache.set(guid, null);
         }
 
-        // Cache snapshots as the canonical local head. State vectors are only
-        // retained for records written before snapshots were persisted.
-        this._legacyLocalStateVectorCache.set(
-          guid,
-          effect.state.localSnapshot ? null : effect.state.localStateVector ?? null,
-        );
         this._localSnapshotCache.set(guid, effect.state.localSnapshot ?? null);
 
         // Integration layer handles actual IDB persistence via onEffect above
@@ -2019,8 +1578,10 @@ export class MergeManager {
    * Public so Document can update sync status when its HSM state changes.
    */
   updateSyncStatus(guid: string, status: SyncStatus): void {
-    // Skip updates during/after destruction to avoid PostOffice teardown errors
-    if (this.destroyed) return;
+    // Skip updates during/after destruction to avoid PostOffice teardown
+    // errors, and during shutdown where per-document teardown transitions
+    // would churn the observable map with updates nothing consumes.
+    if (this.destroyed || this.shuttingDown) return;
     if (syncStatusesEqual(this._syncStatus.get(guid), status)) return;
     this._syncStatus.set(guid, status);
   }

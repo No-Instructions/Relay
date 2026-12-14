@@ -19,7 +19,6 @@ import type {
   SerializablePersistedState,
   SerializableSyncStatus,
 } from './types';
-import { stateVectorFromSnapshot } from '../state-vectors';
 
 // =============================================================================
 // Base64 Encoding/Decoding
@@ -30,6 +29,7 @@ import { stateVectorFromSnapshot } from '../state-vectors';
  * Works in both Node.js and browser environments.
  */
 export function uint8ArrayToBase64(arr: Uint8Array): string {
+  /* global Buffer -- Node hosts (headless Relay) provide Buffer, the native path; browsers fall through. */
   if (typeof Buffer !== 'undefined') {
     return Buffer.from(arr).toString('base64');
   }
@@ -82,11 +82,11 @@ export function serializeEvent(event: MergeEvent): SerializableEvent {
         type: 'PERSISTENCE_LOADED',
         lca: event.lca ? serializeLCA(event.lca) : null,
         ...(event.disk !== undefined ? { disk: event.disk } : {}),
+        ...(event.observedDisk !== undefined
+          ? { observedDisk: event.observedDisk }
+          : {}),
         ...(event.localSnapshot
           ? { localSnapshot: uint8ArrayToBase64(event.localSnapshot) }
-          : {}),
-        ...(event.localStateVector
-          ? { localStateVector: uint8ArrayToBase64(event.localStateVector) }
           : {}),
         ...(event.deferredConflict !== undefined
           ? { deferredConflict: event.deferredConflict }
@@ -124,6 +124,7 @@ export function serializeEvent(event: MergeEvent): SerializableEvent {
     case 'ACQUIRE_LOCK':
       return {
         type: 'ACQUIRE_LOCK',
+        ...(event.accessMode ? { accessMode: event.accessMode } : {}),
       } as unknown as SerializableEvent;
 
     // Events without binary data pass through
@@ -138,14 +139,17 @@ export function serializeEvent(event: MergeEvent): SerializableEvent {
     case 'CONNECTED':
     case 'DISCONNECTED':
     case 'RESOLVE':
-    case 'RESOLVE_HUNK':
+    case 'DECIDE_BLOCK':
     case 'DISMISS_CONFLICT':
     case 'OPEN_DIFF_VIEW':
     case 'CANCEL':
+    case 'DEMOTE_TO_READ':
+    case 'PROMOTE_TO_WRITE':
+    case 'DISCARD_LOCAL_FORK':
     case 'PERSISTENCE_SYNCED':
     case 'MERGE_CONFLICT':
     case 'REMOTE_DOC_UPDATED':
-      return event as unknown as SerializableEvent;
+      return event;
 
     default:
       return event as unknown as SerializableEvent;
@@ -170,11 +174,9 @@ export function deserializeEvent(event: SerializableEvent): MergeEvent {
         type: 'PERSISTENCE_LOADED',
         lca: event.lca ? deserializeLCA(event.lca) : null,
         disk: event.disk ?? undefined,
+        observedDisk: event.observedDisk ?? undefined,
         localSnapshot: event.localSnapshot
           ? base64ToUint8Array(event.localSnapshot)
-          : null,
-        localStateVector: event.localStateVector
-          ? base64ToUint8Array(event.localStateVector)
           : null,
         deferredConflict: event.deferredConflict,
       };
@@ -209,7 +211,7 @@ export function deserializeEvent(event: SerializableEvent): MergeEvent {
 
     // Events without binary data pass through
     default:
-      return event as MergeEvent;
+      return event;
   }
 }
 
@@ -246,7 +248,8 @@ export function serializeEffect(effect: MergeEffect): SerializableEffect {
     case 'DISPATCH_CM6':
     case 'SET_CM6':
     case 'WRITE_DISK':
-      return effect as unknown as SerializableEffect;
+    case 'READER_EDIT_OVERWRITTEN':
+      return effect;
 
     default:
       return effect as unknown as SerializableEffect;
@@ -278,15 +281,19 @@ export function deserializeEffect(effect: SerializableEffect): MergeEffect {
         status: _deserializeSyncStatus(effect.status),
       };
 
+    case 'READER_EDIT_OVERWRITTEN':
+      // Recordings made before the effect named its source describe the
+      // disk repair, the only path that recorded it.
+      return { ...effect, source: effect.source ?? 'disk' };
+
     default:
-      return effect as MergeEffect;
+      return effect;
   }
 }
 
 // Internal helpers for effect serialization (not exported)
 
 function _serializePersistedState(state: PersistedMergeState): SerializablePersistedState {
-  const lcaSnapshot = state.lca?.snapshot;
   const localSnapshot = state.localSnapshot ?? null;
   return {
     guid: state.guid,
@@ -295,17 +302,12 @@ function _serializePersistedState(state: PersistedMergeState): SerializablePersi
       contents: state.lca.contents,
       hash: state.lca.hash,
       mtime: state.lca.mtime,
-      ...(lcaSnapshot
-        ? { snapshot: uint8ArrayToBase64(lcaSnapshot) }
-        : state.lca.stateVector
-          ? { stateVector: uint8ArrayToBase64(state.lca.stateVector) }
-          : {}),
+      ...(state.lca.snapshot
+        ? { snapshot: uint8ArrayToBase64(state.lca.snapshot) }
+        : {}),
     } : null,
     disk: state.disk,
     localSnapshot: localSnapshot ? uint8ArrayToBase64(localSnapshot) : null,
-    ...(!localSnapshot && state.localStateVector
-      ? { localStateVector: uint8ArrayToBase64(state.localStateVector) }
-      : {}),
     lastStatePath: state.lastStatePath,
     deferredConflict: state.deferredConflict,
     persistedAt: state.persistedAt,
@@ -323,17 +325,11 @@ function _deserializePersistedState(state: SerializablePersistedState): Persiste
       ...(state.lca.snapshot
         ? { snapshot: base64ToUint8Array(state.lca.snapshot) }
         : {}),
-      ...(state.lca.stateVector
-        ? { stateVector: base64ToUint8Array(state.lca.stateVector) }
-        : {}),
     } : null,
     disk: state.disk,
     localSnapshot: state.localSnapshot
       ? base64ToUint8Array(state.localSnapshot)
       : null,
-    localStateVector: state.localStateVector
-      ? base64ToUint8Array(state.localStateVector)
-      : undefined,
     lastStatePath: state.lastStatePath,
     deferredConflict: state.deferredConflict,
     persistedAt: state.persistedAt,
@@ -345,8 +341,8 @@ function _serializeSyncStatus(status: SyncStatus): SerializableSyncStatus {
     guid: status.guid,
     status: status.status,
     diskMtime: status.diskMtime,
-    localStateVector: uint8ArrayToBase64(status.localStateVector),
-    remoteStateVector: uint8ArrayToBase64(status.remoteStateVector),
+    localSnapshot: uint8ArrayToBase64(status.localSnapshot),
+    remoteSnapshot: uint8ArrayToBase64(status.remoteSnapshot),
   };
 }
 
@@ -355,8 +351,8 @@ function _deserializeSyncStatus(status: SerializableSyncStatus): SyncStatus {
     guid: status.guid,
     status: status.status,
     diskMtime: status.diskMtime,
-    localStateVector: base64ToUint8Array(status.localStateVector),
-    remoteStateVector: base64ToUint8Array(status.remoteStateVector),
+    localSnapshot: base64ToUint8Array(status.localSnapshot),
+    remoteSnapshot: base64ToUint8Array(status.remoteSnapshot),
   };
 }
 
@@ -375,9 +371,7 @@ export function serializeLCA(lca: LCAState): SerializableLCA {
     contents: lca.contents,
     hash: lca.meta.hash,
     mtime: lca.meta.mtime,
-    ...(lca.snapshot
-      ? { snapshot: uint8ArrayToBase64(lca.snapshot) }
-      : { stateVector: uint8ArrayToBase64(lca.stateVector) }),
+    snapshot: uint8ArrayToBase64(lca.snapshot),
   };
 }
 
@@ -385,18 +379,13 @@ export function serializeLCA(lca: LCAState): SerializableLCA {
  * Deserialize a SerializableLCA back to an LCAState.
  */
 export function deserializeLCA(lca: SerializableLCA): LCAState {
-  const snapshot = lca.snapshot ? base64ToUint8Array(lca.snapshot) : undefined;
-  const stateVector = snapshot
-    ? stateVectorFromSnapshot({ snapshot })
-    : base64ToUint8Array(lca.stateVector!);
   return {
     contents: lca.contents,
     meta: {
       hash: lca.hash,
       mtime: lca.mtime,
     },
-    stateVector,
-    ...(snapshot ? { snapshot } : {}),
+    snapshot: base64ToUint8Array(lca.snapshot),
   };
 }
 

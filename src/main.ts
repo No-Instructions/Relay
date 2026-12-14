@@ -1,6 +1,10 @@
 "use strict";
+import { noteEditorSessionExtension, restoreBeforeUnload, restoreEditorSessions } from "./conflict-note/editorSession";
+import { AttachmentTransfers, type UploadLimitSettings } from "./AttachmentTransfers";
 
+import type { MergeEvent } from "./merge-hsm/types";
 import {
+	type EventRef,
 	TFolder,
 	Notice,
 	MarkdownView,
@@ -28,9 +32,19 @@ import {
 
 import { SharedFolders } from "./SharedFolder";
 import { FolderNavigationDecorations } from "./ui/FolderNav";
+import { openCaseConflictExplanation } from "./ui/CaseConflictModal";
+import { MetadataHealthSidebarNoticeMount } from "./ui/MetadataHealthSidebarNotice";
+import { SidebarNoticeMount } from "./ui/SidebarNoticeMount";
+import { mountComponent } from "./ui/svelteHost.svelte";
+import ServiceMessagesNotice from "./components/ServiceMessagesNotice.svelte";
+import { ServiceMessages, type ServiceMessageAction } from "./ServiceMessages";
+import { SERVICE_MESSAGE_VIEW, ServiceMessageView, openServiceMessageView } from "./ui/ServiceMessageView";
+import { NoteMessageBanners } from "./ui/NoteMessageBanners";
+import { CaseConflictBanners } from "./ui/CaseConflictBanners";
 import { ResourceMeterMount } from "./ui/ResourceMeter";
 import { LiveSettingsTab } from "./ui/SettingsTab";
 import { LoginManager, type LoginSettings } from "./LoginManager";
+import { openUploadSettings } from "./ui/UploadSettingsModal";
 import { EndpointConfigModal } from "./ui/EndpointConfigModal";
 import {
 	curryLog,
@@ -43,6 +57,8 @@ import {
 	stopHSMRecording,
 } from "./debug";
 import { getPatcher, Patcher } from "./Patcher";
+import { SavingFlagPolyfill } from "./SavingFlagPolyfill";
+import { DiskQueueMetrics } from "./DiskQueueMetrics";
 import { LiveTokenStore } from "./LiveTokenStore";
 import NetworkStatus from "./NetworkStatus";
 import { RelayManager } from "./RelayManager";
@@ -61,6 +77,8 @@ import { PostOffice } from "./observable/Postie";
 import { BackgroundSync } from "./BackgroundSync";
 import { HSMStore } from "./merge-hsm/persistence";
 import { trackAsyncCleanup } from "./reloadUtils";
+import { isDestroyedError } from "./DestroyedError";
+import { handleVaultCreate } from "./vaultCreate";
 import { FeatureFlagToggleModal } from "./ui/FeatureFlagModal";
 import { DebugModal } from "./ui/DebugModal";
 import {
@@ -69,20 +87,25 @@ import {
 	detachSyncStatusViews,
 	openSyncStatusView,
 } from "./ui/SyncStatusView";
-import { NamespacedSettings, Settings } from "./SettingsStorage";
+import { type SettingsTree, NamespacedSettings, Settings } from "./SettingsStorage";
+import { ensureLinkUpdatesOn } from "./linkUpdates";
+import { applyingServerChange } from "./serverChanges";
 import { ObsidianFileAdapter, ObsidianNotifier } from "./debugObsididan";
 import { BugReportModal } from "./ui/BugReportModal";
 import { IndexedDBAnalysisModal } from "./ui/IndexedDBAnalysisModal";
 
 import { UpdateManager } from "./UpdateManager";
-import type { PluginWithVersion, Release } from "./UpdateManager";
+import type { Release } from "./UpdateManager";
 import { ReleaseManager } from "./ui/ReleaseManager";
+import { openPluginPage } from "./PluginPage";
 import type { ReleaseSettings } from "./UpdateManager";
 import { SyncSettingsManager } from "./SyncSettings";
 import { ContentAddressedFileStore, isSyncFile } from "./SyncFile";
 import { isDocument } from "./Document";
+import { isCanvas } from "./Canvas";
 import { EndpointManager, type EndpointSettings } from "./EndpointManager";
 import { generateHash } from "./hashing";
+import { normalizeNoteText } from "./diskText";
 import { SelfHostModal } from "./ui/SelfHostModal";
 import { DeviceManager } from "./DeviceManager";
 import type { RemoteSharedFolder } from "./Relay";
@@ -93,6 +116,20 @@ import {
 import { RelayDebugAPI } from "./RelayDebugAPI";
 import { isRelayIgnoreMarkerPath } from "./privateFolderIgnore";
 import { IgnoredRemoteEntriesModal } from "./ui/IgnoredRemoteEntriesModal";
+import { buildCliContext } from "./cli/context";
+import { registerRelayCli } from "./cli/registerCli";
+import { isRetryableHttpError } from "./HttpError";
+import { MetadataHealth } from "./MetadataHealth";
+import { createPublicApi, publishPublicApi, type Api } from "./PublicAPI";
+import {
+	TextViewRegistry,
+	type PluginRegistrationSettings,
+} from "./TextViewRegistry";
+
+type SettingsController = {
+	open(): void | Promise<void>;
+	openTabById(id: string): void | Promise<void>;
+};
 
 interface DebugSettings {
 	debugging: boolean;
@@ -103,9 +140,11 @@ const DEFAULT_DEBUG_SETTINGS: DebugSettings = {
 };
 
 interface RelaySettings extends FeatureFlags, DebugSettings {
+	uploadLimit?: number;
 	sharedFolders: SharedFolderSettings[];
 	release: ReleaseSettings;
 	endpoints: EndpointSettings;
+	plugins?: PluginRegistrationSettings;
 }
 
 const DEFAULT_SETTINGS: RelaySettings = {
@@ -128,6 +167,8 @@ declare const GIT_TAG: string;
 declare const REPOSITORY: string;
 
 export default class Live extends Plugin {
+	public attachmentTransfers!: AttachmentTransfers;
+	api!: Api;
 	appId!: string;
 	private _instanceId!: string;
 	webviewerPatched = false;
@@ -145,10 +186,14 @@ export default class Live extends Plugin {
 	networkStatus!: NetworkStatus;
 	backgroundSync!: BackgroundSync;
 	folderNavDecorations!: FolderNavigationDecorations;
+	private metadataHealthSidebarNotice: MetadataHealthSidebarNoticeMount | null = null;
+	private serviceMessagesSidebarNotice: SidebarNoticeMount | null = null;
 	private resourceMeter: ResourceMeterMount | null = null;
 	relayManager!: RelayManager;
 	deviceManager!: DeviceManager;
 	private relayDebugAPI!: RelayDebugAPI;
+	private metadataHealth: MetadataHealth | null = null;
+	private savingFlagPolyfill: SavingFlagPolyfill | null = null;
 	settingsTab!: LiveSettingsTab;
 	settings!: Settings<RelaySettings>;
 	updateManager!: UpdateManager;
@@ -158,6 +203,8 @@ export default class Live extends Plugin {
 	public releaseSettings!: NamespacedSettings<ReleaseSettings>;
 	public loginSettings!: NamespacedSettings<LoginSettings>;
 	public endpointSettings!: NamespacedSettings<EndpointSettings>;
+	private pluginRegistrySettings!: NamespacedSettings<PluginRegistrationSettings>;
+	private textViewRegistry!: TextViewRegistry;
 	debug!: (...args: unknown[]) => void;
 	log!: (...args: unknown[]) => void;
 	warn!: (...args: unknown[]) => void;
@@ -168,6 +215,10 @@ export default class Live extends Plugin {
 	get metadataBridge(): MetadataBridge | undefined {
 		return this._liveViews;
 	}
+	/** The view manager, for the debug surface's read-only probes. */
+	get liveViews(): LiveViewManager | undefined {
+		return this._liveViews;
+	}
 	fileDiffMergeWarningKey = "file-diff-merge-warning";
 	version = GIT_TAG;
 	repo = REPOSITORY;
@@ -175,21 +226,21 @@ export default class Live extends Plugin {
 	private _hsmStore!: HSMStore;
 	promises = new PromiseTracker();
 
-	enableDebugging(save?: boolean) {
+	async enableDebugging(save?: boolean): Promise<void> {
 		setDebugging(true);
 		console.warn("RelayInstances", RelayInstances);
 		if (save) {
-			this.debugSettings.update((settings) => ({
+			return this.debugSettings.update((settings) => ({
 				...settings,
 				debugging: true,
 			}));
 		}
 	}
 
-	disableDebugging(save?: boolean) {
+	async disableDebugging(save?: boolean): Promise<void> {
 		setDebugging(false);
 		if (save) {
-			this.debugSettings.update((settings) => ({
+			return this.debugSettings.update((settings) => ({
 				...settings,
 				debugging: false,
 			}));
@@ -200,7 +251,7 @@ export default class Live extends Plugin {
 		const setTo = !this.debugSettings.get().debugging;
 		setDebugging(setTo);
 		if (save) {
-			this.debugSettings.update((settings) => ({
+			void this.debugSettings.update((settings) => ({
 				...settings,
 				debugging: setTo,
 			}));
@@ -247,12 +298,13 @@ export default class Live extends Plugin {
 				removedSharedRoots.push({ folder, path: folder.path });
 			}
 		}
-		for (const { folder } of removedSharedRoots) {
+		const destroyedRoots = removedSharedRoots;
+		for (const { folder } of destroyedRoots) {
 			this.sharedFolders.delete(folder);
 		}
 
 		const isUnderRemovedSharedRoot = (path: string): boolean => {
-			return removedSharedRoots.some(
+			return destroyedRoots.some(
 				(root) => path === root.path || path.startsWith(root.path + "/"),
 			);
 		};
@@ -272,7 +324,9 @@ export default class Live extends Plugin {
 				continue;
 			}
 			const vpath = folder.getVirtualPath(event.path);
-			if (folder.isPendingDelete(vpath)) {
+			// Consume the suppression token: this vault event IS the echo of
+			// our own trash effect.
+			if (folder.consumePendingDelete(vpath)) {
 				continue;
 			}
 			vaultLog("Delete", event.path);
@@ -305,6 +359,9 @@ export default class Live extends Plugin {
 					readyFolder.deleteFiles(deletePaths);
 				})
 				.catch((error) => {
+					if (isDestroyedError(error)) {
+						return;
+					}
 					this.error("vault delete failed", error);
 				})
 				.finally(() => {
@@ -381,7 +438,7 @@ export default class Live extends Plugin {
 	 */
 	resetToDefaultEndpoints() {
 		this.loginManager.getEndpointManager().clearValidatedEndpoints();
-		this.endpointSettings.update(() => ({}));
+		void this.endpointSettings.update(() => ({}));
 		new Notice("Reset to default endpoints", 3000);
 	}
 
@@ -489,9 +546,9 @@ export default class Live extends Plugin {
 		// PostOffice deliveries, and other ghost-plugin symptoms. Loud
 		// error is the point — silent leaks used to manifest as
 		// flaky test runs days later.
-		const w = window as any;
+		const w = window as unknown as { __relayInstances?: Set<string> };
 		if (!w.__relayInstances) w.__relayInstances = new Set<string>();
-		const leaked: string[] = Array.from(w.__relayInstances);
+		const leaked: string[] = Array.from(w.__relayInstances ?? []);
 		if (leaked.length > 0) {
 			console.error(
 				`[Relay] leaked plugin instance(s) from a previous lifecycle: ${leaked.join(", ")}. ` +
@@ -501,9 +558,9 @@ export default class Live extends Plugin {
 			);
 		}
 		this._instanceId = Math.random().toString(36).slice(2, 10);
-		w.__relayInstances.add(this._instanceId);
+		w.__relayInstances?.add(this._instanceId);
 
-		this.appId = (this.app as any).appId;
+		this.appId = (this.app as unknown as { appId: string }).appId;
 		setPluginRequestConfig({ pluginId: this.manifest.id });
 		const start = moment.now();
 		RelayInstances.set(this, "plugin");
@@ -516,7 +573,7 @@ export default class Live extends Plugin {
 		this.promises.setDefaultOwner(`plugin:${this._instanceId}`);
 
 		let onloadComplete!: () => void;
-		trackPromise(
+		void trackPromise(
 			`plugin:onload:${this._instanceId}`,
 			new Promise<void>((resolve) => {
 				onloadComplete = resolve;
@@ -537,7 +594,25 @@ export default class Live extends Plugin {
 				disableConsole: false, // Disable console logging
 			},
 		);
-		initializeMetrics(this.app, (ref) => this.registerEvent(ref));
+		const diskQueueMetrics = new DiskQueueMetrics(this.app.vault.adapter, this.timeProvider);
+		this.register(() => diskQueueMetrics.destroy());
+		initializeMetrics(
+			this.app,
+			(ref: EventRef) => this.registerEvent(ref),
+			(el, type, callback) => this.registerDomEvent(el, type, callback),
+			diskQueueMetrics,
+		);
+		// While the page is hidden, the PostOffice delivery timer can be throttled
+		// or suspended, so a pending batch may sit undelivered. On returning to the
+		// foreground, poke the PostOffice to re-evaluate and flush anything that
+		// was waiting out a throttled timer, rather than waiting for it to wake.
+		if (typeof document !== "undefined") {
+			this.registerDomEvent(document, "visibilitychange", () => {
+				if (document.visibilityState === "visible") {
+					PostOffice.peekInstance()?.tick();
+				}
+			});
+		}
 		this.notifier = new ObsidianNotifier();
 
 		this.debug = curryLog("[System 3][Relay]", "debug");
@@ -547,21 +622,62 @@ export default class Live extends Plugin {
 
 		this.log("Plugin started", { version: this.manifest.version });
 
-		this.settings = new Settings(this, DEFAULT_SETTINGS);
+		this.settings = new Settings<RelaySettings>(this, DEFAULT_SETTINGS);
 		await this.settings.load();
 
-		this.featureSettings = new NamespacedSettings(this.settings, "(enable*)");
-		this.debugSettings = new NamespacedSettings(this.settings, "(debugging)");
-		this.folderSettings = new NamespacedSettings(
-			this.settings,
-			"sharedFolders",
+		// Enable the stored link-update preference only when the vault never
+		// chose. An explicit opt-out still governs this user's own renames;
+		// peer renames temporarily answer the preference as on to repair links.
+		await ensureLinkUpdatesOn(this.app.vault);
+
+		const settingsTree = this.settings as unknown as SettingsTree;
+		this.featureSettings = new NamespacedSettings(settingsTree, "(enable*)");
+		this.debugSettings = new NamespacedSettings(settingsTree, "(debugging)");
+		this.folderSettings = new NamespacedSettings(settingsTree, "sharedFolders");
+		this.releaseSettings = new NamespacedSettings(settingsTree, "release");
+		this.loginSettings = new NamespacedSettings(settingsTree, "login");
+		this.endpointSettings = new NamespacedSettings(settingsTree, "endpoints");
+		this.pluginRegistrySettings = new NamespacedSettings(
+			settingsTree,
+			"plugins",
 		);
-		this.releaseSettings = new NamespacedSettings(this.settings, "release");
-		this.loginSettings = new NamespacedSettings(this.settings, "login");
-		this.endpointSettings = new NamespacedSettings(this.settings, "endpoints");
 
 		const flagManager = FeatureFlagManager.getInstance();
 		flagManager.setSettings(this.featureSettings);
+		this.register(
+			flagManager.subscribe((manager) => {
+				this.setMetadataHealthFeatureEnabled(
+					manager.getFlag(flag.enableMetadataHealthNotice),
+				);
+			}),
+		);
+
+		this.savingFlagPolyfill = new SavingFlagPolyfill(Vault.prototype);
+		this.register(
+			flagManager.subscribe((manager) => {
+				if (this._unloading) return;
+				this.savingFlagPolyfill?.setEnabled(
+					manager.getFlag(flag.enableSavingFlagPolyfill),
+				);
+			}),
+		);
+
+		// Canvas presence attaches and detaches with its flag: a refresh
+		// re-attaches every live view, which creates or destroys the
+		// presence plugin for open canvases.
+		let canvasPresence = flagManager.getFlag(flag.enableCanvasPresence);
+		this.register(
+			flagManager.subscribe((manager) => {
+				if (this._unloading) return;
+				const enabled = manager.getFlag(flag.enableCanvasPresence);
+				if (enabled === canvasPresence) return;
+				canvasPresence = enabled;
+				void this._liveViews?.refresh("[Canvas presence flag]");
+			}),
+		);
+		this.savingFlagPolyfill.setEnabled(
+			flagManager.getFlag(flag.enableSavingFlagPolyfill),
+		);
 
 		// Initialize HSM disk recording if enabled
 		if (flags().enableHSMRecording) {
@@ -579,12 +695,12 @@ export default class Live extends Plugin {
 
 		this.settingsTab = new LiveSettingsTab(this.app, this);
 		this.addRibbonIcon("satellite", "Relay", () => {
-			this.openSettings();
+			void this.openSettings();
 		});
 
 		// Initialize update manager
 		this.updateManager = new UpdateManager(
-			this as unknown as PluginWithVersion,
+			this,
 			this.timeProvider,
 			this.releaseSettings,
 		);
@@ -620,7 +736,9 @@ export default class Live extends Plugin {
 		this.register(
 			this.debugSettings.subscribe((settings) => {
 				if (settings.debugging) {
-					this.enableDebugging();
+					this.enableDebugging().catch((error: unknown) => {
+						this.warn("Unable to enable debugging", error);
+					});
 					this.removeCommand("enable-debugging");
 					this.addCommand({
 						id: "show-debug-info",
@@ -644,7 +762,9 @@ export default class Live extends Plugin {
 						id: "disable-debugging",
 						name: "Disable debugging",
 						callback: () => {
-							this.disableDebugging(true);
+							this.disableDebugging(true).catch((error: unknown) => {
+								this.warn("Unable to disable debugging", error);
+							});
 						},
 					});
 				} else {
@@ -654,7 +774,9 @@ export default class Live extends Plugin {
 						id: "enable-debugging",
 						name: "Enable debugging",
 						callback: () => {
-							this.enableDebugging(true);
+							this.enableDebugging(true).catch((error: unknown) => {
+								this.warn("Unable to enable debugging", error);
+							});
 						},
 					});
 				}
@@ -665,7 +787,7 @@ export default class Live extends Plugin {
 			id: "open-settings",
 			name: "Open settings",
 			callback: () => {
-				this.openSettings();
+				void this.openSettings();
 			},
 		});
 
@@ -705,7 +827,7 @@ export default class Live extends Plugin {
 					this.relayManager,
 					(relay) => {
 						// Open relay settings after successful creation
-						this.openSettings(`/relays?id=${relay.id}`);
+						void this.openSettings(`/relays?id=${relay.id}`);
 					},
 				);
 				this.openModals.push(modal);
@@ -736,6 +858,17 @@ export default class Live extends Plugin {
 		}));
 
 		this.vault = this.app.vault;
+		const uploadSettings = new NamespacedSettings<UploadLimitSettings>(settingsTree, "(uploadLimit)");
+		this.register(() => uploadSettings.destroy());
+		this.attachmentTransfers = new AttachmentTransfers(this.vault, this.manifest.id, uploadSettings);
+		await this.attachmentTransfers.initialize();
+		if (Platform.isMobile) {
+			this.addCommand({
+				id: "upload-settings",
+				name: "Upload settings",
+				callback: () => openUploadSettings(this.app, this.attachmentTransfers),
+			});
+		}
 		const vaultName = this.vault.getName();
 		this.fileManager = this.app.fileManager;
 
@@ -770,7 +903,36 @@ export default class Live extends Plugin {
 			this._createSharedFolder.bind(this),
 			this.folderSettings,
 			this._hsmStore,
+			this.hashStore,
+			this.timeProvider,
+			this.appId,
 		);
+
+		this.textViewRegistry = new TextViewRegistry(
+			this.pluginRegistrySettings,
+			(viewType) => {
+				const registry = (this.app as unknown as {
+					viewRegistry?: { getViewCreatorByType?: (viewType: string) => unknown };
+				}).viewRegistry;
+				const probe = registry?.getViewCreatorByType;
+				if (typeof probe !== "function") return undefined;
+				return !!probe.call(registry, viewType);
+			},
+		);
+
+		const publicApi = createPublicApi(
+			this.relayManager,
+			this.loginManager,
+			this.textViewRegistry,
+			this.app.workspace,
+			() => {
+				void this._liveViews?.refresh("public-api:text-view-registration");
+			},
+		);
+		this.register(() => {
+			publicApi.detach();
+		});
+		publishPublicApi(this, this.app.workspace, publicApi.api);
 
 		// Register the sync-status view factory before the workspace layout
 		// is restored. Obsidian restores leaves during boot; leaves of an
@@ -782,6 +944,7 @@ export default class Live extends Plugin {
 				new SyncStatusView(leaf, {
 					sharedFolders: this.sharedFolders,
 					timeProvider: this.timeProvider,
+					debugAPI: this.relayDebugAPI,
 				}),
 		);
 
@@ -796,6 +959,19 @@ export default class Live extends Plugin {
 		);
 
 		this.networkStatus = new NetworkStatus(this.timeProvider, HEALTH_URL);
+
+		this.registerView(SERVICE_MESSAGE_VIEW, leaf => new ServiceMessageView(leaf));
+		this.registerEditorExtension(noteEditorSessionExtension);
+		const serviceMessages = new ServiceMessages(this.appId, this.manifest.id, this.timeProvider);
+		this.register(() => serviceMessages.destroy());
+		this.register(this.networkStatus.subscribeServiceMessageSelection(selection => serviceMessages.updateSelection(selection)));
+		this.serviceMessagesSidebarNotice = new SidebarNoticeMount(
+			this.app.workspace,
+			"system3-service-messages-slot",
+			(target, anchor) => mountComponent(ServiceMessagesNotice, {
+				target, anchor, props: { messages: serviceMessages, onAction: (action: ServiceMessageAction) => { void this.openServiceMessageAction(action); } },
+			}),
+		);
 
 		this.backgroundSync = new BackgroundSync(
 			this.loginManager,
@@ -824,12 +1000,27 @@ export default class Live extends Plugin {
 				});
 			}
 
+			// Apply persisted view registrations before folders connect: leaves
+			// are enumerated as folders come up, with no guarantee a consumer
+			// plugin's own startup has run yet. Every enabled plugin has
+			// registered its view factories by layout-ready, so a stored
+			// registration whose view type no longer resolves is pruned here.
+			this.textViewRegistry.load();
+
 			this.sharedFolders.load();
+			this.addChild(new NoteMessageBanners(
+				this.app, serviceMessages, this.sharedFolders, this.textViewRegistry,
+				action => { void this.openServiceMessageAction(action); },
+			));
+			this.addChild(new CaseConflictBanners(
+				this.app, this.sharedFolders, this.textViewRegistry, this.explainCaseConflict,
+			));
 			this._liveViews = new LiveViewManager(
 				this.app,
 				this.sharedFolders,
 				this.loginManager,
 				this.networkStatus,
+				this.textViewRegistry,
 			);
 
 			// NOTE: Extensions list should be loaded once and then mutated.
@@ -849,7 +1040,7 @@ export default class Live extends Plugin {
 			this.tokenStore.start();
 
 			if (!Platform.isIosApp) {
-				// We can't run network status on iOS or it will always be offline.
+				// iOS health probes must not control sync connectivity.
 				this.networkStatus.addEventListener("offline", () => {
 					this.tokenStore.stop();
 					this.relayManager.offline();
@@ -858,11 +1049,11 @@ export default class Live extends Plugin {
 				});
 				this.networkStatus.addEventListener("online", () => {
 					this.tokenStore.start();
-					this.relayManager.online();
+					void this.relayManager.online();
 					this._liveViews.goOnline();
 				});
-				this.networkStatus.start();
 			}
+			this.networkStatus.start({ monitorConnectivity: !Platform.isIosApp });
 
 			this.registerView(
 				VIEW_TYPE_DIFFERENCES,
@@ -885,7 +1076,7 @@ export default class Live extends Plugin {
 									.setTitle("Relay: Relay settings")
 									.setIcon("gear")
 									.onClick(() => {
-										this.openSettings(`/relays?id=${folder.relayId}`);
+										void this.openSettings(`/relays?id=${folder.relayId}`);
 									});
 							});
 							menu.addItem((item) => {
@@ -893,7 +1084,7 @@ export default class Live extends Plugin {
 									.setTitle("Relay: Local folder settings")
 									.setIcon("gear")
 									.onClick(() => {
-										this.openSettings(`/shared-folders?id=${folder.guid}`);
+										void this.openSettings(`/shared-folders?id=${folder.guid}`);
 									});
 							});
 							menu.addItem((item) => {
@@ -908,9 +1099,9 @@ export default class Live extends Plugin {
 											folder.disconnect();
 										} else {
 											folder.shouldConnect = true;
-											folder.connect();
+											void folder.connect();
 										}
-										this._liveViews.refresh("folder connection toggle");
+										void this._liveViews.refresh("folder connection toggle");
 									});
 							});
 						} else if (exactSharedFolder) {
@@ -919,7 +1110,7 @@ export default class Live extends Plugin {
 									.setTitle("Relay: Local folder settings")
 									.setIcon("gear")
 									.onClick(() => {
-										this.openSettings(`/shared-folders?id=${folder.guid}`);
+										void this.openSettings(`/shared-folders?id=${folder.guid}`);
 									});
 							});
 						}
@@ -935,6 +1126,9 @@ export default class Live extends Plugin {
 											this.timeProvider,
 										);
 										void folder.resync().catch((error) => {
+											if (isDestroyedError(error)) {
+												return;
+											}
 											this.warn("Relay: Resync failed", error);
 										});
 									});
@@ -980,8 +1174,13 @@ export default class Live extends Plugin {
 									.setTitle("Relay: Download")
 									.setIcon("cloud-download")
 									.onClick(async () => {
-										await ifile.pull();
-										new Notice(`Download complete: ${ifile.name}`);
+										try {
+											await ifile.pull();
+											new Notice(`Download complete: ${ifile.name}`);
+										} catch (e) {
+											this.warn("manual download failed", ifile.path, e);
+											new Notice(`Download failed: ${ifile.name}`);
+										}
 									});
 							});
 							if (this.debugSettings.get().debugging) {
@@ -1014,7 +1213,7 @@ export default class Live extends Plugin {
 				}),
 			);
 			this.setup();
-			this._liveViews.refresh("init");
+			void this._liveViews.refresh("init");
 			this.loadTime = moment.now() - start;
 			onloadComplete();
 		});
@@ -1024,7 +1223,7 @@ export default class Live extends Plugin {
 		try {
 			await folder.addRelayIgnoreMarker(target.path);
 			this.folderNavDecorations.refresh();
-			this._liveViews.refresh("relayignore added");
+			void this._liveViews.refresh("relayignore added");
 			const entries = folder.getIgnoredRemoteEntries(target.path);
 			if (entries.length > 0) {
 				new IgnoredRemoteEntriesModal(this.app, folder, entries).open();
@@ -1041,12 +1240,44 @@ export default class Live extends Plugin {
 		try {
 			await folder.removeRelayIgnoreMarker(target.path);
 			this.folderNavDecorations.refresh();
-			this._liveViews.refresh("relayignore removed");
+			void this._liveViews.refresh("relayignore removed");
 			new Notice(`Relay will sync ${target.path}.`);
 		} catch (error) {
 			this.warn("Failed to remove .relayignore", error);
 			new Notice(`Failed to remove .relayignore from ${target.path}`);
 		}
+	}
+
+	private setMetadataHealthFeatureEnabled(enabled: boolean): void {
+		if (this._unloading) return;
+
+		if (!enabled) {
+			this.destroyMetadataHealthFeature();
+			return;
+		}
+
+		if (!this.metadataHealth) {
+			this.metadataHealth = new MetadataHealth(
+				this.app.metadataCache,
+				this.timeProvider,
+			);
+			this.metadataHealth.start();
+		}
+
+		if (!this.metadataHealthSidebarNotice) {
+			const metadataHealth = this.metadataHealth;
+			this.metadataHealthSidebarNotice = new MetadataHealthSidebarNoticeMount(
+				this.app.workspace,
+				metadataHealth,
+			);
+		}
+	}
+
+	private destroyMetadataHealthFeature(): void {
+		this.metadataHealthSidebarNotice?.destroy();
+		this.metadataHealthSidebarNotice = null;
+		this.metadataHealth?.destroy();
+		this.metadataHealth = null;
 	}
 
 	private _createSharedFolder(
@@ -1055,6 +1286,7 @@ export default class Live extends Plugin {
 		relayId?: string,
 		authoritative?: boolean,
 		remote?: RemoteSharedFolder,
+		ownsPath?: (path: string) => boolean,
 	): SharedFolder {
 		// Validate guid before creating settings (prevents invalid UUIDs from being persisted)
 		if (!guid || !S3RN.validateUUID(guid)) {
@@ -1066,14 +1298,14 @@ export default class Live extends Plugin {
 
 		// Initialize settings with pattern matching syntax
 		const folderSettings = new NamespacedSettings<SharedFolderSettings>(
-			this.settings,
+			this.settings as unknown as SettingsTree,
 			`sharedFolders/[guid=${guid}]`,
 		);
 		const settings: SharedFolderSettings = { guid: guid, path: path };
 		if (relayId) {
 			settings["relay"] = relayId;
 		}
-		folderSettings.update((current) => {
+		void folderSettings.update((current) => {
 			return {
 				...current,
 				path,
@@ -1083,7 +1315,11 @@ export default class Live extends Plugin {
 					sync: current.sync ? current.sync : SyncSettingsManager.defaultFlags,
 				},
 			};
-		}, true);
+		}, true).catch((error) => {
+			if (this._unloading) return;
+			const message = error instanceof Error ? error.message : String(error);
+			this.warn(`Failed to persist shared folder settings for ${path}: ${message}`);
+		});
 
 		const folder = new SharedFolder(
 			this.appId,
@@ -1103,6 +1339,8 @@ export default class Live extends Plugin {
 			relayId,
 			authoritative,
 			remote,
+			this.attachmentTransfers,
+			ownsPath,
 		);
 		return folder;
 	}
@@ -1110,35 +1348,62 @@ export default class Live extends Plugin {
 	private _onLogout() {
 		this.tokenStore?.clear();
 		this.relayManager?.logout();
-		this._liveViews.refresh("logout");
+		void this._liveViews.refresh("logout");
 	}
 
 	private _onLogin() {
 		this.sharedFolders.load();
 		this.relayManager?.login();
-		this._liveViews.refresh("login");
+		void this._liveViews.refresh("login");
 		withFlag(flag.enableDeviceManagement, () => {
-			this.deviceManager.register();
+			void this.deviceManager.register();
 		});
 	}
 
+	/** Opens why an item's name conflicts with another spelling, from its pill or banner. */
+	explainCaseConflict = (folder: SharedFolder, file: TAbstractFile): void => {
+		openCaseConflictExplanation(this.app, folder, file);
+	};
+
 	async openSettings(path: string = "/") {
-		// eslint-disable-next-line @typescript-eslint/no-explicit-any
-		const setting = (this.app as any).setting;
+		const setting = (
+			this.app as typeof this.app & { setting: SettingsController }
+		).setting;
 		await setting.open();
 		await setting.openTabById("system3-relay");
 		this.settingsTab.navigateTo(path);
 	}
 
+	async openServiceMessageAction(action: ServiceMessageAction): Promise<void> {
+		try {
+			if (action.type === "settings") {
+				await this.openSettings(action.path);
+			} else if (action.type === "link") {
+				window.open(action.url, "_blank", "noopener,noreferrer");
+			} else {
+				const setting = (this.app as typeof this.app & { setting: SettingsController & { close(): void } }).setting;
+				setting.close();
+				await openServiceMessageView(this.app.workspace, action);
+			}
+		} catch (error) {
+			this.warn("Unable to open service message action", error);
+		}
+	}
+
 	openReleaseManager(version?: string) {
 		const modal = new ReleaseManager(this.app, this, version);
 
-		const app = this.app as any;
-		const setting = app.setting;
+		const setting = (
+			this.app as unknown as { setting: { close(): void } }
+		).setting;
 		setting.close();
 
 		this.openModals.push(modal);
 		modal.open();
+	}
+
+	openPluginPage(): void {
+		openPluginPage(this.app, this.manifest.id);
 	}
 
 	openGithubRelease(release?: Release | string): void {
@@ -1152,14 +1417,24 @@ export default class Live extends Plugin {
 	}
 
 	patchWebviewer(): void {
-		// eslint-disable-next-line
-		const plugin = this;
+		const owner = () => this;
 		try {
 			if (this.webviewerPatched) {
 				return;
 			}
 
-			const webviewer = (this.app as any).internalPlugins?.plugins?.webviewer;
+			const webviewer = (
+				this.app as unknown as {
+					internalPlugins?: {
+						plugins?: {
+							webviewer?: {
+								instance?: { options?: Record<string, unknown> };
+								enabled?: boolean;
+							};
+						};
+					};
+				}
+			).internalPlugins?.plugins?.webviewer;
 			if (!webviewer?.instance?.options || !webviewer.enabled) {
 				this.warn("Webviewer plugin not found or not initialized");
 				return;
@@ -1178,7 +1453,15 @@ export default class Live extends Plugin {
 
 			Object.defineProperty(options, "openExternalURLs", {
 				get() {
-					const currentEvent = window.event as any;
+					const plugin = owner();
+					// The getter runs inside Obsidian's open-url dispatch, and the
+					// window's current event is the only handle on that dispatch; it is
+					// read through a probe because lib.dom marks the property deprecated.
+					const currentEvent = (
+						window as unknown as {
+							event?: { type?: string; detail?: { url?: string } };
+						}
+					).event;
 					if (currentEvent?.type === "open-url" && currentEvent?.detail?.url) {
 						const url = currentEvent.detail.url;
 						for (const pattern of plugin.interceptedUrls) {
@@ -1194,9 +1477,9 @@ export default class Live extends Plugin {
 							}
 						}
 					}
-					return originalDesc.value;
+					return originalDesc.value as unknown;
 				},
-				set(value) {
+				set(value: unknown) {
 					originalDesc.value = value;
 				},
 				configurable: true,
@@ -1230,6 +1513,8 @@ export default class Live extends Plugin {
 			this.app.workspace,
 			this.sharedFolders,
 			this.backgroundSync,
+			this.explainCaseConflict,
+			Platform.isMobile ? file => openUploadSettings(this.app, this.attachmentTransfers, file.attachmentTask().key) : undefined,
 		);
 		this.folderNavDecorations.refresh();
 
@@ -1242,7 +1527,7 @@ export default class Live extends Plugin {
 		this.registerEvent(
 			this.app.workspace.on("file-open", (file) => {
 				workspaceLog("file-open");
-				plugin._liveViews.refresh("file-open");
+				void plugin._liveViews.refresh("file-open");
 				if (file instanceof TFile) {
 					sendDiagnosticToHSM(file, { type: 'OBSIDIAN_FILE_OPENED', path: file.path });
 				}
@@ -1252,7 +1537,7 @@ export default class Live extends Plugin {
 		this.registerEvent(
 			this.app.workspace.on("layout-change", () => {
 				workspaceLog("layout-change");
-				this._liveViews.refresh("layout-change");
+				void this._liveViews.refresh("layout-change");
 			}),
 		);
 
@@ -1270,28 +1555,20 @@ export default class Live extends Plugin {
 
 		this.registerEvent(
 			this.app.vault.on("create", (tfile) => {
-				// NOTE: this is called on every file at startup...
-				const folder = this.sharedFolders.lookup(tfile.path);
-				if (folder) {
-					if (tfile instanceof TFile && isRelayIgnoreMarkerPath(tfile.path)) {
+				if (tfile instanceof TFile && isRelayIgnoreMarkerPath(tfile.path)) {
+					const folder = this.sharedFolders.lookup(tfile.path);
+					if (folder) {
 						void folder.refreshIgnoredMarkers().then(() => {
+							folder.releaseUnownedFiles();
 							return folder.syncFileTree();
 						}).catch((error) => {
 							this.warn("Failed to resync after .relayignore was created", error);
 						});
 						this.folderNavDecorations.refresh();
-						return;
 					}
-					if (folder.isIgnoredVaultPath(tfile.path)) return;
-					const newDocs = folder.placeHold([tfile]);
-					if (newDocs.length > 0) {
-						folder.uploadFile(tfile);
-					} else {
-						folder.whenReady().then((folder) => {
-							folder.getFile(tfile);
-						});
-					}
+					return;
 				}
+				handleVaultCreate(this, tfile);
 			}),
 		);
 
@@ -1348,19 +1625,23 @@ export default class Live extends Plugin {
 				}
 				const fromFolder = this.sharedFolders.lookup(oldPath);
 				const toFolder = this.sharedFolders.lookup(file.path);
-				const folder = fromFolder || toFolder;
-				if (fromFolder && toFolder) {
-					// between two shared folders
+				if (fromFolder && fromFolder === toFolder) {
+					fromFolder.notifyVaultRename(file, oldPath);
+				} else if (fromFolder || toFolder) {
+					fromFolder?.renameFile(file, oldPath);
+					// A folder arriving from elsewhere brings its .relayignore
+					// markers: read them before the destination classifies it.
+					await toFolder?.refreshIgnoredMarkers();
+					toFolder?.renameFile(file, oldPath);
+				}
+				if (fromFolder || toFolder) {
 					vaultLog("Rename", file.path, oldPath);
-					await fromFolder.renameFile(file, oldPath);
-					await toFolder.renameFile(file, oldPath);
-					this._liveViews.refresh("rename");
-					this.folderNavDecorations.quickRefresh();
-				} else if (folder) {
-					vaultLog("Rename", file.path, oldPath);
-					await folder.renameFile(file, oldPath);
-					this._liveViews.refresh("rename");
-					this.folderNavDecorations.refresh();
+					void this._liveViews.refresh("rename");
+					if (fromFolder && toFolder) {
+						this.folderNavDecorations.quickRefresh();
+					} else {
+						this.folderNavDecorations.refresh();
+					}
 				}
 			}),
 		);
@@ -1373,46 +1654,89 @@ export default class Live extends Plugin {
 					vaultLog("Modify", tfile.path);
 					const file = folder.proxy.getFile(tfile);
 					if (file && isSyncFile(file)) {
-						file.sync();
+						if (!(tfile instanceof TFile)) {
+							vaultLog(
+								"Skipping SyncFile modify -- event did not receive a TFile",
+								tfile.path,
+							);
+						} else {
+							vaultLog("Modify SyncFile", {
+								path: tfile.path,
+								virtualPath: file.path,
+								guid: file.guid,
+								mtime: tfile.stat.mtime,
+								size: tfile.stat.size,
+							});
+							file.noteLocalModify(tfile.stat);
+							void file.sync().catch((error) => {
+								if (isRetryableHttpError(error)) {
+									void folder.backgroundSync
+										.enqueueRetryableSync(file, error)
+										.catch((retryError) => {
+											vaultLog("Binary file retry failed", retryError);
+										});
+									return;
+								}
+								vaultLog("Binary file sync failed", error);
+							});
+						}
 					}
 
-					// Send DISK_CHANGED to HSM for documents with active lock
-					// (but not when we're the ones doing the save)
+					// Send only genuinely external changes to the document HSM.
 					if (
 						file &&
 						isDocument(file) &&
 						file.hsm &&
-						!file.isSaving &&
 						tfile instanceof TFile
 					) {
 						try {
-							const contents = await this.app.vault.read(tfile);
-							const encoder = new TextEncoder();
-							const hash = await generateHash(encoder.encode(contents).buffer);
-							file.hsm.send({
-								type: 'DISK_CHANGED',
-								contents,
-								mtime: tfile.stat.mtime,
-								hash,
-							});
+							await file.handleDiskChange();
 						} catch (e) {
 							vaultLog("Failed to send DISK_CHANGED to HSM", e);
 						}
 					}
 
+					// Canvas machines re-read disk themselves; the modify
+					// event is the whole signal. A hibernated canvas cannot
+					// act on it — disk change is a wake trigger, and the
+					// wake's first evaluation reads the changed file.
+					if (file && isCanvas(file) && tfile instanceof TFile) {
+						try {
+							if (file.isMaterialized) {
+								file.hsm.send({ type: 'DISK_CHANGED' });
+							} else {
+								folder?.mergeManager?.wakeManagedFile(file.guid);
+							}
+						} catch (e) {
+							vaultLog("Failed to send DISK_CHANGED to canvas", e);
+						}
+					}
+
 					// Dataview race condition
 					this.timeProvider.setTimeout(() => {
-						this.app.metadataCache.trigger("resolve", file);
+						this.app.metadataCache.trigger("resolve", tfile);
 					}, 10);
 				}
 			}),
 		);
 
-		// eslint-disable-next-line @typescript-eslint/no-this-alias
+		// eslint-disable-next-line @typescript-eslint/no-this-alias -- Prototype patches need the plugin instance when their receiver is the patched view.
 		const plugin = this;
 
 		/** Route a diagnostic event to the HSM for the given file (if it's a Relay document). */
-		const sendDiagnosticToHSM = (file: TFile, event: any) => {
+		/**
+		 * The Relay-stamped flags and internal fields the view hooks read
+		 * off a markdown view.
+		 */
+		type PatchedMarkdownView = MarkdownView & {
+			__relaySaving?: boolean;
+			__relayLoading?: "initial" | "reload" | false | null;
+			dirty?: boolean;
+			lastSavedData?: string | null;
+			isPlaintext?: boolean;
+		};
+
+		const sendDiagnosticToHSM = (file: TFile, event: MergeEvent) => {
 			try {
 				const folder = plugin.sharedFolders.lookup(file.path);
 				if (folder) {
@@ -1442,8 +1766,9 @@ export default class Live extends Plugin {
 
 		getPatcher().patch(MarkdownView.prototype, {
 			// When this is called, the active editors haven't yet updated.
-			onUnloadFile(old: any) {
+			onUnloadFile(old: (...args: unknown[]) => unknown) {
 				return function (this: MarkdownView, file: TFile) {
+					restoreBeforeUnload(this);
 					if (file instanceof TFile) {
 						try {
 							if (typeof this.getViewData === 'function') {
@@ -1455,16 +1780,17 @@ export default class Live extends Plugin {
 						}
 						sendDiagnosticToHSM(file, { type: 'OBSIDIAN_FILE_UNLOADED', path: file.path });
 					}
-					// @ts-ignore
 					return old.call(this, file);
 				};
 			},
 		});
 
-		const TextFileViewPrototype = Object.getPrototypeOf(MarkdownView.prototype);
+		const TextFileViewPrototype = Object.getPrototypeOf(
+			MarkdownView.prototype,
+		) as Record<string, unknown>;
 		getPatcher().patch(TextFileViewPrototype, {
-			setViewData(old: any) {
-				return function (this: any, data: string, clear: boolean) {
+			setViewData(old: (...args: unknown[]) => unknown) {
+				return function (this: PatchedMarkdownView, data: string, clear: boolean) {
 					// Universal disk→CRDT ingest point for every TextFileView
 					// subclass (markdown, canvas, kanban, …). Obsidian calls
 					// setViewData synchronously inside loadFileInternal before
@@ -1486,10 +1812,14 @@ export default class Live extends Plugin {
 								if (folder) {
 									const doc = folder.proxy.getFile(file);
 									if (doc && isDocument(doc) && doc.hsm) {
+										// Note text is LF everywhere past this
+										// boundary.
 										doc.hsm.send({
 											type: 'OBSIDIAN_SET_VIEW_DATA',
-											data,
+											data: normalizeNoteText(data),
 											clear,
+											diskReload:
+												this.__relayLoading === "reload" ? true : undefined,
 										});
 									}
 								}
@@ -1501,13 +1831,13 @@ export default class Live extends Plugin {
 					return old.call(this, data, clear);
 				};
 			},
-			loadFileInternal(old: any) {
-				return async function (this: any, file: TFile, isInitialLoad: boolean) {
+			loadFileInternal(old: (...args: unknown[]) => Promise<unknown>) {
+				return async function (this: PatchedMarkdownView, file: TFile, isInitialLoad: boolean) {
 					// Mark the critical section: view.file has already been
 					// reassigned by the caller; view.data is still stale until
 					// setData runs inside the original call. The getViewData
 					// patch above throws while this flag is set.
-					this.__relayLoading = true;
+					this.__relayLoading = isInitialLoad ? "initial" : "reload";
 
 					// Capture state before calling original
 					const dirty = this.dirty;
@@ -1532,8 +1862,15 @@ export default class Live extends Plugin {
 								const doc = folder.proxy.getFile(file);
 								if (doc && isDocument(doc) && doc.hsm) {
 									// Read disk content only to compute diagnostic flags.
-									const diskContent = await plugin.app.vault.read(file);
-									const contentChanged = lastSavedData !== diskContent;
+									// Normalize both sides so platform EOLs never
+									// register as content changes.
+									const diskContent = normalizeNoteText(
+										await plugin.app.vault.read(file),
+									);
+									const contentChanged =
+										(typeof lastSavedData === "string"
+											? normalizeNoteText(lastSavedData)
+											: lastSavedData) !== diskContent;
 									const willMerge = dirty && contentChanged && isPlaintext;
 
 									doc.hsm.send({
@@ -1561,12 +1898,12 @@ export default class Live extends Plugin {
 		});
 
 		getPatcher().patch(this.app.vault, {
-			process(old: any) {
+			process(old: (...args: unknown[]) => unknown) {
 				return async function (
-					this: any,
-					tfile: any,
+					this: unknown,
+					tfile: TFile,
 					fn: (data: string) => string,
-					options: any,
+					options: unknown,
 				) {
 					try {
 						const folder = plugin.sharedFolders.lookup(tfile.path);
@@ -1575,11 +1912,16 @@ export default class Live extends Plugin {
 							if (tfile instanceof TFile && file && isDocument(file)) {
 								const hsm = file.hsm;
 								if (hsm) {
-									await hsm.registerMachineEdit(fn);
+									// The vault where the change behind this edit was
+									// made publishes it; a vault applying the change
+									// from the server holds its copy for that one.
+									await hsm.registerMachineEdit(fn, {
+										publisher: !applyingServerChange(plugin.app.vault),
+									});
 								}
 							}
 						}
-					} catch (e: any) {
+					} catch (e: unknown) {
 						plugin.log(e);
 					}
 
@@ -1618,13 +1960,13 @@ export default class Live extends Plugin {
 					old: (
 						file: TFile,
 						sourcePath: string,
-						omitMdExtension?: boolean | undefined,
+						omitMdExtension?: boolean,
 					) => string,
 				) {
 					return function (
 						file: TFile,
 						sourcePath: string,
-						omitMdExtension?: boolean | undefined,
+						omitMdExtension?: boolean,
 					) {
 						const folder = plugin.sharedFolders.lookup(file.path);
 						if (folder) {
@@ -1638,7 +1980,11 @@ export default class Live extends Plugin {
 									: file.name;
 							const normalizedFileName = normalizePath(file.name);
 							const destinationFiles = (
-								plugin.app.metadataCache as any
+								plugin.app.metadataCache as unknown as {
+					uniqueFileLookup: {
+						get(key: string): TFile[] | undefined;
+					};
+				}
 							).uniqueFileLookup.get(normalizedFileName.toLowerCase());
 
 							// If there are no conflicts (unique file), return the fileName
@@ -1672,14 +2018,13 @@ export default class Live extends Plugin {
 			action: string;
 			relay?: string;
 			id?: string;
-			version?: string;
 		}
 
 		this.registerObsidianProtocolHandler("relay/settings/relays", async (e) => {
 			const parameters = e as unknown as Parameters;
 			const query = new URLSearchParams({ ...parameters }).toString();
-			const path = `/${parameters.action.split("/").slice(-1)}?${query}`;
-			this.openSettings(path);
+			const path = `/${parameters.action.split("/").pop() ?? ""}?${query}`;
+			void this.openSettings(path);
 		});
 
 		this.registerObsidianProtocolHandler(
@@ -1687,19 +2032,44 @@ export default class Live extends Plugin {
 			async (e) => {
 				const parameters = e as unknown as Parameters;
 				const query = new URLSearchParams({ ...parameters }).toString();
-				const path = `/${parameters.action.split("/").slice(-1)}?${query}`;
-				this.openSettings(path);
+				const path = `/${parameters.action.split("/").pop() ?? ""}?${query}`;
+				void this.openSettings(path);
 			},
 		);
 
-		this.registerObsidianProtocolHandler("relay/upgrade", async (e) => {
-			const parameters = e as unknown as Parameters;
-			const version = parameters.version?.trim();
-			this.openReleaseManager(version);
+		this.registerObsidianProtocolHandler("relay/upgrade", (parameters) => {
+			if (this.releaseSettings.get().channel === "beta") {
+				this.openReleaseManager(parameters.version?.trim());
+			} else {
+				this.openPluginPage();
+			}
 		});
 
 		this.backgroundSync.start();
 		this.updateManager.start();
+		this.registerRelayCli();
+	}
+
+	/**
+	 * Register the `relay` command family with the Obsidian CLI. Requires a
+	 * desktop app new enough to expose registerCliHandler; older apps and
+	 * mobile get no commands and no error.
+	 */
+	private registerRelayCli(): void {
+		if (!Platform.isDesktopApp || !requireApiVersion("1.12.2")) return;
+		const registrar = this as unknown as { registerCliHandler?: unknown };
+		if (typeof registrar.registerCliHandler !== "function") return;
+		const ctx = buildCliContext(this, {
+			flags: this.featureSettings,
+			debugging: {
+				get: () => this.debugSettings.get().debugging,
+				set: (on) => on ? this.enableDebugging(true) : this.disableDebugging(true),
+			},
+			metadataHealth: () => this.metadataHealth,
+			debugAPI: this.relayDebugAPI,
+		});
+		const ids = registerRelayCli(this, ctx);
+		this.debug(`[cli] registered ${ids.length} commands`);
 	}
 
 	removeCommand(command: string): void {
@@ -1708,11 +2078,22 @@ export default class Live extends Plugin {
 			// @ts-ignore
 			super.removeCommand(command);
 		} else {
-			const appAny = this.app as any;
+			const appAny = this.app as unknown as {
+				commands: {
+					commands: Record<string, unknown>;
+					editorCommands: Record<string, unknown>;
+				};
+				hotkeyManager: {
+					removeDefaultHotkeys(id: string): boolean;
+				};
+			};
 			const appCommands = appAny.commands;
 			const qualifiedCommand = `system3-relay:${command}`;
 			if (
-				appCommands.commands.hasOwnProperty(qualifiedCommand) ||
+				Object.prototype.hasOwnProperty.call(
+					appCommands.commands,
+					qualifiedCommand,
+				) ||
 				appAny.hotkeyManager.removeDefaultHotkeys(qualifiedCommand)
 			) {
 				delete appCommands.commands[qualifiedCommand];
@@ -1730,7 +2111,7 @@ export default class Live extends Plugin {
 			} catch (error) {
 				const e = error as { message?: string; stack?: string };
 				console.error(
-					`[Relay] onunload failed at step: ${name}: ${e?.message ?? error}\n${e?.stack ?? ""}`,
+					`[Relay] onunload failed at step: ${name}: ${e?.message ?? String(error)}\n${e?.stack ?? ""}`,
 				);
 				// Do NOT rethrow. A single step's failure must not abort the
 				// rest of onunload; every later step represents a distinct
@@ -1740,7 +2121,8 @@ export default class Live extends Plugin {
 		};
 		setActiveTracker(null);
 		this.promises.destroy();
-		this.promises = null as any;
+		this.promises = null as unknown as typeof this.promises;
+		teardownStep("attachmentTransfers.destroy", () => this.attachmentTransfers?.destroy());
 		teardownStep("pendingVaultDeleteFlush", () => {
 			if (this.pendingVaultDeleteFlush !== null) {
 				window.clearTimeout(this.pendingVaultDeleteFlush);
@@ -1752,22 +2134,32 @@ export default class Live extends Plugin {
 		teardownStep("relayDebugAPI.destroy", () => {
 			this.relayDebugAPI?.destroy();
 		});
-		this.relayDebugAPI = null as any;
+		this.relayDebugAPI = null as unknown as typeof this.relayDebugAPI;
+
+		teardownStep("savingFlagPolyfill.disarm", () => {
+			this.savingFlagPolyfill?.disarm();
+		});
+		this.savingFlagPolyfill = null;
+
+		teardownStep("noteEditorSessions.restore", restoreEditorSessions);
 
 		// Cleanup all monkeypatches and destroy the singleton
 		teardownStep("Patcher.destroy", () => {
 			Patcher.destroy();
 		});
 
-		teardownStep("timeProvider.destroy", () => {
-			this.timeProvider?.destroy();
+		teardownStep("metadataHealthFeature.destroy", () => {
+			this.destroyMetadataHealthFeature();
 		});
-		this.timeProvider = null as any;
+		teardownStep("serviceMessagesSidebarNotice.destroy", () => {
+			this.serviceMessagesSidebarNotice?.destroy();
+		});
+		this.serviceMessagesSidebarNotice = null;
 
 		teardownStep("folderNavDecorations.destroy", () => {
 			this.folderNavDecorations?.destroy();
 		});
-		this.folderNavDecorations = null as any;
+		this.folderNavDecorations = null as unknown as typeof this.folderNavDecorations;
 
 		teardownStep("resourceMeter.destroy", () => {
 			this.resourceMeter?.destroy();
@@ -1784,23 +2176,27 @@ export default class Live extends Plugin {
 			teardownStep("updateManager.destroy", () => {
 				this.updateManager.destroy();
 			});
-			this.updateManager = null as any;
+			this.updateManager = null as unknown as typeof this.updateManager;
 		}
 
 		teardownStep("liveViews.destroy", () => {
 			this._liveViews?.destroy();
 		});
-		this._liveViews = null as any;
+		this._liveViews = null as unknown as typeof this._liveViews;
+		teardownStep("textViewRegistry.destroy", () => {
+			this.textViewRegistry?.destroy();
+		});
+		this.textViewRegistry = null as unknown as typeof this.textViewRegistry;
 
 		teardownStep("relayManager.destroy", () => {
 			this.relayManager?.destroy();
 		});
-		this.relayManager = null as any;
+		this.relayManager = null as unknown as typeof this.relayManager;
 
 		teardownStep("deviceManager.destroy", () => {
 			this.deviceManager?.destroy();
 		});
-		this.deviceManager = null as any;
+		this.deviceManager = null as unknown as typeof this.deviceManager;
 
 		teardownStep("tokenStore.stop", () => {
 			this.tokenStore?.stop();
@@ -1811,7 +2207,7 @@ export default class Live extends Plugin {
 		teardownStep("tokenStore.destroy", () => {
 			this.tokenStore?.destroy();
 		});
-		this.tokenStore = null as any;
+		this.tokenStore = null as unknown as typeof this.tokenStore;
 
 		teardownStep("networkStatus.stop", () => {
 			this.networkStatus?.stop();
@@ -1819,7 +2215,7 @@ export default class Live extends Plugin {
 		teardownStep("networkStatus.destroy", () => {
 			this.networkStatus?.destroy();
 		});
-		this.networkStatus = null as any;
+		this.networkStatus = null as unknown as typeof this.networkStatus;
 
 		teardownStep("openModals.close", () => {
 			this.openModals.forEach((modal) => {
@@ -1831,7 +2227,7 @@ export default class Live extends Plugin {
 		teardownStep("sharedFolders.destroy", () => {
 			this.sharedFolders?.destroy();
 		});
-		this.sharedFolders = null as any;
+		this.sharedFolders = null as unknown as typeof this.sharedFolders;
 
 		// Flush pending HSM writes and close the database after SharedFolders
 		// are destroyed. Capture the store reference locally before clearing
@@ -1844,44 +2240,44 @@ export default class Live extends Plugin {
 				`plugin:teardown:hsmStore.destroy:${this._instanceId}`,
 			);
 		});
-		this._hsmStore = null as any;
+		this._hsmStore = null as unknown as typeof this._hsmStore;
 
 		teardownStep("settingsTab.destroy", () => {
 			this.settingsTab?.destroy();
 		});
-		this.settingsTab = null as any;
+		this.settingsTab = null as unknown as typeof this.settingsTab;
 
 		teardownStep("loginManager.destroy", () => {
 			this.loginManager?.destroy();
 		});
-		this.loginManager = null as any;
+		this.loginManager = null as unknown as typeof this.loginManager;
 
 		teardownStep("backgroundSync.destroy", () => {
 			this.backgroundSync?.destroy();
 		});
-		this.backgroundSync = null as any;
+		this.backgroundSync = null as unknown as typeof this.backgroundSync;
 
 		teardownStep("hashStore.destroy", () => {
 			this.hashStore.destroy();
 		});
-		this.hashStore = null as any;
+		this.hashStore = null as unknown as typeof this.hashStore;
 
 		teardownStep("workspace.updateOptions", () => {
 			this.app?.workspace.updateOptions();
 		});
-		this.app = null as any;
-		this.fileManager = null as any;
-		this.manifest = null as any;
-		this.vault = null as any;
+		this.app = null as unknown as typeof this.app;
+		this.fileManager = null as unknown as typeof this.fileManager;
+		this.manifest = null as unknown as typeof this.manifest;
+		this.vault = null as unknown as typeof this.vault;
 
 		teardownStep("debugSettings.destroy", () => {
 			this.debugSettings.destroy();
 		});
-		this.debugSettings = null as any;
+		this.debugSettings = null as unknown as typeof this.debugSettings;
 		teardownStep("folderSettings.destroy", () => {
 			this.folderSettings.destroy();
 		});
-		this.folderSettings = null as any;
+		this.folderSettings = null as unknown as typeof this.folderSettings;
 
 		// Destroy FeatureFlagManager before destroying featureSettings
 		teardownStep("FeatureFlagManager.destroy", () => {
@@ -1891,48 +2287,56 @@ export default class Live extends Plugin {
 		teardownStep("featureSettings.destroy", () => {
 			this.featureSettings.destroy();
 		});
-		this.featureSettings = null as any;
+		this.featureSettings = null as unknown as typeof this.featureSettings;
 		teardownStep("releaseSettings.destroy", () => {
 			this.releaseSettings.destroy();
 		});
-		this.releaseSettings = null as any;
+		this.releaseSettings = null as unknown as typeof this.releaseSettings;
 		teardownStep("loginSettings.destroy", () => {
 			this.loginSettings.destroy();
 		});
-		this.loginSettings = null as any;
+		this.loginSettings = null as unknown as typeof this.loginSettings;
 		teardownStep("endpointSettings.destroy", () => {
 			this.endpointSettings.destroy();
 		});
-		this.endpointSettings = null as any;
+		this.endpointSettings = null as unknown as typeof this.endpointSettings;
+		teardownStep("pluginRegistrySettings.destroy", () => {
+			this.pluginRegistrySettings.destroy();
+		});
+		this.pluginRegistrySettings = null as unknown as typeof this.pluginRegistrySettings;
 		teardownStep("settings.destroy", () => {
 			this.settings.destroy();
 		});
-		this.settings = null as any;
+		this.settings = null as unknown as typeof this.settings;
 
 		this.interceptedUrls.length = 0;
 		teardownStep("PostOffice.destroy", () => {
 			PostOffice.destroy();
 		});
 
-		this.notifier = null as any;
+		this.notifier = null as unknown as typeof this.notifier;
 
 		teardownStep("auditTeardown", () => {
 			auditTeardown();
 		});
 		teardownStep("flushLogs", () => {
-			flushLogs();
+			void flushLogs();
 		});
-		this.promises = null as any;
+		teardownStep("timeProvider.destroy", () => {
+			this.timeProvider?.destroy();
+		});
+		this.timeProvider = null as unknown as typeof this.timeProvider;
+		this.promises = null as unknown as typeof this.promises;
 
 		// Clear our instance ID from the leak-detection set LAST — if
 		// anything above throws, we leave the ID in place so the next
 		// load surfaces it as a leak. The pre-clear warning at the top
 		// of onload() turns this into an actionable signal.
-		(window as any).__relayInstances?.delete(this._instanceId);
+		(window as unknown as { __relayInstances?: Set<string> }).__relayInstances?.delete(this._instanceId);
 	}
 
 	async loadSettings() {
-		this.settings.load();
+		void this.settings.load();
 	}
 
 	async saveSettings() {

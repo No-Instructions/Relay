@@ -16,6 +16,8 @@ import {
 	isParentOf,
 	followRedone,
 	getItemCleanStart,
+	getItem,
+	ContentDeleted,
 	createID,
 	isDeleted,
 	addToDeleteSet,
@@ -28,9 +30,11 @@ import {
 	Item,
 	GC,
 	DeleteSet,
-	AbstractType,
 	Transaction,
+	type UndoManager,
 	Doc,
+	snapshot,
+	type Snapshot,
 } from "yjs/dist/src/internals";
 
 import * as time from "lib0/time";
@@ -38,6 +42,10 @@ import * as decoding from "lib0/decoding";
 
 import type { SerializedCapturedOp, SerializedCaptureState } from "./types";
 import { serializeOrigin, deserializeOrigin } from "./origins";
+
+/** The shared-type shape yjs's own APIs exchange, named without repeating
+ * its any-parameterized event argument at every site. */
+type YType = Parameters<Transaction["changed"]["has"]>[0];
 
 // ---------------------------------------------------------------------------
 // CapturedOp
@@ -50,9 +58,9 @@ import { serializeOrigin, deserializeOrigin } from "./origins";
 export class CapturedOp {
 	readonly insertions: DeleteSet;
 	readonly deletions: DeleteSet;
-	readonly origin: any;
+	readonly origin: unknown;
 	readonly timestamp: number;
-	readonly meta: Map<any, any>;
+	readonly meta: Map<unknown, unknown>;
 
 	/** IDB key when persisted via _storage. Null for in-memory-only entries. */
 	_storeKey: number | null = null;
@@ -66,7 +74,7 @@ export class CapturedOp {
 	constructor(
 		deletions: DeleteSet,
 		insertions: DeleteSet,
-		origin: any,
+		origin: unknown,
 		timestamp: number,
 	) {
 		this.insertions = insertions;
@@ -82,7 +90,7 @@ export class CapturedOp {
 // ---------------------------------------------------------------------------
 
 export interface OpCaptureOptions {
-	trackedOrigins: Set<any>;
+	trackedOrigins: Set<unknown>;
 	captureTimeout?: number;
 	deleteFilter?: (item: Item) => boolean;
 }
@@ -96,7 +104,7 @@ export interface OpCaptureOptions {
  */
 function releaseEntry(
 	tr: Transaction,
-	scope: AbstractType<any>[],
+	scope: YType[],
 	entry: CapturedOp,
 ): void {
 	iterateDeletedStructs(tr, entry.deletions, (item: Item | GC) => {
@@ -118,8 +126,8 @@ export class OpCapture {
 	readonly entries: CapturedOp[] = [];
 
 	private readonly doc: Doc;
-	private readonly scope: AbstractType<any>[];
-	private readonly trackedOrigins: Set<any>;
+	private readonly scope: YType[];
+	private readonly trackedOrigins: Set<unknown>;
 	private readonly captureTimeout: number;
 	private readonly deleteFilter: (item: Item) => boolean;
 	private lastChange: number = 0;
@@ -133,7 +141,7 @@ export class OpCapture {
 	_storage: OpCaptureStorage | null = null;
 
 	constructor(
-		typeScope: AbstractType<any> | AbstractType<any>[],
+		typeScope: YType | YType[],
 		opts: OpCaptureOptions,
 	) {
 		const scopeArr = Array.isArray(typeScope) ? typeScope : [typeScope];
@@ -153,7 +161,9 @@ export class OpCapture {
 				) ||
 				(!this.trackedOrigins.has(transaction.origin) &&
 					(!transaction.origin ||
-						!this.trackedOrigins.has(transaction.origin.constructor)))
+						!this.trackedOrigins.has(
+							(transaction.origin as { constructor?: unknown }).constructor,
+						)))
 			) {
 				return;
 			}
@@ -169,7 +179,7 @@ export class OpCapture {
 			});
 
 			const now = time.getUnixTime();
-			const origin = transaction.origin;
+			const origin: unknown = transaction.origin;
 
 			let coalesced = false;
 
@@ -226,12 +236,12 @@ export class OpCapture {
 					const lastOp = this.entries[this.entries.length - 1];
 					const serialized = this.serializeEntry(lastOp);
 					if (lastOp._storeKey !== null) {
-						this._storage.update(lastOp._storeKey, serialized);
+						void this._storage.update(lastOp._storeKey, serialized);
 					} else if (lastOp._pendingKey) {
 						// Key not resolved yet — chain the update
-						lastOp._pendingKey.then((key) => {
+						void lastOp._pendingKey.then((key) => {
 							if (this._storage) {
-								this._storage.update(key, serialized);
+								void this._storage.update(key, serialized);
 							}
 						});
 					}
@@ -240,7 +250,7 @@ export class OpCapture {
 					const serialized = this.serializeEntry(entry);
 					const keyPromise = this._storage.append(serialized);
 					entry._pendingKey = keyPromise;
-					keyPromise.then((key) => {
+					void keyPromise.then((key) => {
 						entry._storeKey = key;
 						entry._pendingKey = null;
 					});
@@ -284,13 +294,54 @@ export class OpCapture {
 	}
 
 	/** All entries with a specific origin. */
-	byOrigin(origin: any): CapturedOp[] {
+	byOrigin(origin: unknown): CapturedOp[] {
 		return this.entries.filter((e) => e.origin === origin);
 	}
 
 	/** Entries captured since a mark with a specific origin. */
-	sinceByOrigin(mark: number, origin: any): CapturedOp[] {
+	sinceByOrigin(mark: number, origin: unknown): CapturedOp[] {
 		return this.entries.slice(mark).filter((e) => e.origin === origin);
+	}
+
+	/**
+	 * Operations whose visible effects are absent from an authoritative head.
+	 * Provider delivery flags cannot establish server acceptance: the server
+	 * may reject an update after this client has handed it to the provider.
+	 */
+	unpublishedSince(server: Snapshot): CapturedOp | null {
+		const local = snapshot(this.doc);
+		const insertions = new DeleteSet();
+		const deletions = new DeleteSet();
+		for (const [client, end] of local.sv) {
+			const start = server.sv.get(client) ?? 0;
+			if (end > start) addToDeleteSet(insertions, client, start, end - start);
+		}
+		for (const [client, ranges] of local.ds.clients) {
+			const accepted = server.ds.clients.get(client) ?? [];
+			let acceptedIndex = 0;
+			for (const range of ranges) {
+				let start = range.clock;
+				const end = start + range.len;
+				while (acceptedIndex < accepted.length && accepted[acceptedIndex].clock + accepted[acceptedIndex].len <= start) acceptedIndex++;
+				for (let i = acceptedIndex; i < accepted.length; i++) {
+					const other = accepted[i];
+					if (other.clock >= end) break;
+					if (other.clock > start) addToDeleteSet(deletions, client, start, other.clock - start);
+					start = Math.max(start, other.clock + other.len);
+				}
+				if (start < end) addToDeleteSet(deletions, client, start, end - start);
+			}
+		}
+		let changed = false;
+		this.doc.transact(tr => {
+			iterateDeletedStructs(tr, insertions, item => {
+				if (item instanceof Item && !item.deleted && this.scope.some(type => isParentOf(type, item))) changed = true;
+			});
+			iterateDeletedStructs(tr, deletions, item => {
+				if (item instanceof Item && item.deleted && !isDeleted(insertions, item.id) && this.scope.some(type => isParentOf(type, item))) changed = true;
+			});
+		});
+		return changed ? new CapturedOp(deletions, insertions, this, time.getUnixTime()) : null;
 	}
 
 	// -----------------------------------------------------------------------
@@ -380,7 +431,7 @@ export class OpCapture {
 								itemsToRedo,
 								entry.insertions,
 								false, // ignoreRemoteMapChanges
-								umShim as any,
+								umShim as unknown as UndoManager,
 							);
 						});
 
@@ -398,9 +449,9 @@ export class OpCapture {
 
 					// Clear search markers on changed types
 					transaction.changed.forEach(
-						(subProps: Set<string | null>, type: AbstractType<any>) => {
-							if (subProps.has(null) && (type as any)._searchMarker) {
-								(type as any)._searchMarker.length = 0;
+						(subProps: Set<string | null>, type: YType) => {
+							if (subProps.has(null) && type._searchMarker) {
+								type._searchMarker.length = 0;
 							}
 						},
 					);
@@ -428,12 +479,12 @@ export class OpCapture {
 
 		if (this._storage) {
 			if (keysToRemove.length > 0) {
-				this._storage.remove(keysToRemove);
+				void this._storage.remove(keysToRemove);
 			}
 			if (pendingKeysToAwait.length > 0) {
-				Promise.all(pendingKeysToAwait).then((keys) => {
+				void Promise.all(pendingKeysToAwait).then((keys) => {
 					if (this._storage) {
-						this._storage.remove(keys);
+						void this._storage.remove(keys);
 					}
 				});
 			}
@@ -464,7 +515,7 @@ export class OpCapture {
 	 *
 	 * Throws if any entry has been synced to remote (use reverse() instead).
 	 */
-	cancel(entries: CapturedOp[]): void {
+	cancel(entries: CapturedOp[], authoritativeDoc?: Doc): void {
 		if (entries.length === 0) return;
 
 		for (const entry of entries) {
@@ -530,8 +581,29 @@ export class OpCapture {
 									this.scope.some((type) => isParentOf(type, struct)) &&
 									!isDeleted(entry.insertions, struct.id)
 								) {
+									// A rejected deletion may already have been collected
+									// locally. Its accepted content is still on the server
+									// under the same item IDs; refill it before reviving it.
+									if (struct.content instanceof ContentDeleted) {
+										const source = authoritativeDoc && getItem(authoritativeDoc.store, struct.id);
+										if (!(source instanceof Item) || source.deleted || source.content instanceof ContentDeleted) {
+											throw new Error("OpCapture.cancel(): deleted content is unavailable");
+										}
+										const offset = struct.id.clock - source.id.clock;
+										const length = Math.min(struct.length, source.length - offset);
+										if (length < struct.length) {
+											getItemCleanStart(transaction, createID(struct.id.client, struct.id.clock + length));
+										}
+										let content = source.content.copy();
+										if (offset > 0) content = content.splice(offset);
+										if (content.getLength() > length) content.splice(length);
+										struct.content = content;
+										// Item.info bit 2 is Yjs's countable flag; a persisted
+										// ContentDeleted item was decoded without it.
+										struct.info = (struct.info & ~2) | (content.isCountable() ? 2 : 0);
+									}
 									struct.deleted = false;
-									const parent = struct.parent as AbstractType<any>;
+									const parent = struct.parent as YType;
 									if (parent._length != null) {
 										parent._length += struct.length;
 									}
@@ -549,14 +621,16 @@ export class OpCapture {
 						releaseEntry(transaction, this.scope, entry);
 					}
 
-					// Clear search markers on changed types
-					transaction.changed.forEach(
-						(subProps: Set<string | null>, type: AbstractType<any>) => {
-							if (subProps.has(null) && (type as any)._searchMarker) {
-								(type as any)._searchMarker.length = 0;
-							}
-						},
-					);
+					// Un-tombstoning bypasses Yjs's own bookkeeping, so every cached
+					// search marker positioned after a revived item now reports an
+					// index that is short by the revived length. transaction.changed
+					// only covers types touched by real Yjs ops (the insertion
+					// deletes above), so clear the caches of all scope types.
+					for (const type of this.scope) {
+						if (type._searchMarker) {
+							type._searchMarker.length = 0;
+						}
+					}
 				},
 				this,
 			);
@@ -581,16 +655,37 @@ export class OpCapture {
 
 		if (this._storage) {
 			if (keysToRemove.length > 0) {
-				this._storage.remove(keysToRemove);
+				void this._storage.remove(keysToRemove);
 			}
 			if (pendingKeysToAwait.length > 0) {
-				Promise.all(pendingKeysToAwait).then((keys) => {
+				void Promise.all(pendingKeysToAwait).then((keys) => {
 					if (this._storage) {
-						this._storage.remove(keys);
+						void this._storage.remove(keys);
 					}
 				});
 			}
 		}
+	}
+
+	/**
+	 * Map keys deleted by an entry, for scopes over Y.Map roots (an item's
+	 * parentSub is its map key). Used by deletion-history surfaces to
+	 * render captured bursts as path lists.
+	 */
+	deletedKeys(entry: CapturedOp): string[] {
+		const keys = new Set<string>();
+		transact(this.doc, (transaction: Transaction) => {
+			iterateDeletedStructs(transaction, entry.deletions, (item: Item | GC) => {
+				if (
+					item instanceof Item &&
+					item.parentSub != null &&
+					this.scope.some((type) => isParentOf(type, item))
+				) {
+					keys.add(item.parentSub);
+				}
+			});
+		});
+		return [...keys];
 	}
 
 	/**
@@ -624,12 +719,12 @@ export class OpCapture {
 
 		if (this._storage) {
 			if (keysToRemove.length > 0) {
-				this._storage.remove(keysToRemove);
+				void this._storage.remove(keysToRemove);
 			}
 			if (pendingKeysToAwait.length > 0) {
-				Promise.all(pendingKeysToAwait).then((keys) => {
+				void Promise.all(pendingKeysToAwait).then((keys) => {
 					if (this._storage) {
-						this._storage.remove(keys);
+						void this._storage.remove(keys);
 					}
 				});
 			}
@@ -661,7 +756,7 @@ export class OpCapture {
 
 		this.entries.length = 0;
 
-		this._storage?.clear();
+		void this._storage?.clear();
 	}
 
 	// -----------------------------------------------------------------------
@@ -686,7 +781,7 @@ export class OpCapture {
 	 */
 	static restore(
 		doc: Doc,
-		typeScope: AbstractType<any> | AbstractType<any>[],
+		typeScope: YType | YType[],
 		state: SerializedCaptureState,
 		opts: OpCaptureOptions,
 		savedEntries?: Array<{ k: number; v: SerializedCapturedOp }>,

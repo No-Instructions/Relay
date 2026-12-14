@@ -1,9 +1,9 @@
 /**
- * E2E Recording Bridge
+ * Recording Bridge
  *
  * Per-folder passive sink for HSM transition events pushed by MergeHSM
  * via the `onTransition` callback. Streams entries to disk (via onEntry)
- * and captures in-memory timelines on demand for E2E tests.
+ * and captures in-memory timelines on demand for diagnostic clients.
  *
  * Lifecycle: 1:1 with SharedFolder. Created during folder init,
  * disposed during folder destroy.
@@ -12,7 +12,7 @@
 import type { MergeEvent, MergeEffect, StatePath } from '../types';
 import type { TimeProvider } from '../../TimeProvider';
 import { DefaultTimeProvider } from '../../TimeProvider';
-import type { HSMLogEntry, RecordingSummary } from './types';
+import type { HSMLogEntry, RecordingSummary, SerializableEvent } from './types';
 import {
   serializeEvent,
   serializeEffect,
@@ -55,7 +55,7 @@ export interface E2ERecordingState {
 }
 
 // =============================================================================
-// E2ERecordingBridge
+// Recording bridge
 // =============================================================================
 
 export class E2ERecordingBridge {
@@ -110,7 +110,7 @@ export class E2ERecordingBridge {
         guid,
         path: this._getFullPath(guid) ?? path,
         seq,
-        event: { type: eventType, ...(extra ?? {}) } as any,
+        event: { type: eventType, ...(extra ?? {}) } as unknown as SerializableEvent,
         from: currentStatePath,
         to: currentStatePath,
         effects: [],

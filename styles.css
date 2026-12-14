@@ -1,4 +1,6 @@
 .invalid-link {
+	--icon-size: 16px;
+	--icon-stroke-width: 2px;
 	display: inline-flex;
 	color: var(--link-external-color);
 	width: 0.8em;
@@ -9,13 +11,53 @@
 	display: none;
 }
 
+.is-mobile .relay-upload-limit-container {
+	padding-bottom: var(--keyboard-height, 0px);
+}
+
+.is-mobile .relay-upload-limit-container .modal {
+	max-height: min(100%, var(--dialog-max-height));
+}
+
+.relay-upload-file-row.setting-item {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.relay-upload-file-row .setting-item-name {
+	overflow-wrap: anywhere;
+}
+
+.relay-upload-file-status {
+	display: inline-flex;
+	align-items: center;
+	gap: var(--size-4-1);
+	white-space: nowrap;
+	color: var(--text-warning);
+	font-size: var(--font-ui-smaller);
+	--icon-size: var(--icon-s);
+}
+
+.relay-upload-file-status svg {
+	display: block;
+}
+
+.relay-upload-file-status.is-ready {
+	color: var(--text-success, var(--color-green));
+}
+
+.is-mobile .relay-hidden-modal-wrapper ~ .prompt .breadcrumb-icon,
+.is-mobile .relay-hidden-modal-wrapper ~ .prompt .breadcrumb-separator {
+	flex-shrink: 0;
+}
+
 .user-awareness-positioning-parent {
 	position: relative;
 }
 
 .remote-caret {
 	position: absolute;
-	border-left: black;
+	border-left: #000;
 	border-left-style: solid;
 	border-left-width: 2px;
 	height: 1em;
@@ -31,19 +73,20 @@
 	font-weight: normal;
 	line-height: normal;
 	user-select: none;
-	color: white;
+	color: #fff;
 	padding-left: 2px;
 	padding-right: 2px;
 	z-index: 3;
 }
 
-.system3-pill {
-	padding-inline-end: 0px !important;
+/* Matches the specificity of Obsidian's collapsible tree-item padding. */
+.tree-item-self.system3-pill {
+	padding-inline-end: 0px;
 }
 
 .system3-pill:hover > .system3-folder-icons {
 	background-color: var(--color-base-05);
-	width: auto !important;
+	width: auto;
 }
 
 .system3-pill:hover > .system3-folder-icons > .system3-icon {
@@ -85,11 +128,11 @@
 	opacity: 0.45;
 }
 
-.system3-sync-status-folder {
+.tree-item-self.system3-sync-status-folder {
 	position: relative;
 	cursor: pointer;
-	margin-inline-start: 0px !important;
-	padding-inline-start: 24px !important;
+	margin-inline-start: 0px;
+	padding-inline-start: 24px;
 }
 
 .system3-sync-status-folder .nav-folder-title-content {
@@ -100,11 +143,27 @@
 	white-space: nowrap;
 }
 
-.system3-sync-status-folder-menu {
-	left: var(--system3-sync-status-menu-left) !important;
-	right: auto !important;
-	width: var(--system3-sync-status-menu-width) !important;
-	min-width: var(--system3-sync-status-menu-width) !important;
+.system3-sync-status-panel .blocked-uploads .sync-status-section-header {
+	display: block;
+	padding-block: 0;
+}
+
+.system3-sync-status-panel .blocked-upload-limit {
+	display: inline-block;
+	min-width: 44px;
+	min-height: 44px;
+	padding: 0;
+	background: transparent;
+	box-shadow: none;
+	color: var(--link-color);
+	font: inherit;
+	letter-spacing: inherit;
+	white-space: nowrap;
+	cursor: pointer;
+}
+
+.system3-sync-status-panel .blocked-upload-limit:hover {
+	color: var(--link-color-hover);
 }
 
 .relay-folder-create-actions {
@@ -142,10 +201,8 @@
 
 .workspace-split.mod-root
 	.workspace-leaf:nth-child(n)
-	.workspace-leaf-content[data-type="markdown"]:has(
-		.system3-banner-box
-	)::before {
-	top: 4em !important;
+	.workspace-leaf-content[data-type="markdown"].system3-has-banner::before {
+	top: 4em;
 }
 
 .obsidian-live-banner {
@@ -191,16 +248,186 @@
 	font: var(--font-interface-theme);
 }
 
-.system3-header-button,
-.system3-login-button {
-	background: var(--interactive-accent) !important;
-	color: var(--text-on-accent) !important;
-	border: var(--modal-border-width) solid var(--pill-border-color-hover) !important;
+/* Element-qualified to outrank Obsidian's button:not(.clickable-icon) styling. */
+button.system3-header-button,
+button.system3-login-button {
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
+	border: var(--modal-border-width) solid var(--pill-border-color-hover);
 	cursor: pointer;
 	font-weight: bold;
 	font-size: var(--font-ui-medium);
 	font: var(--font-interface-theme);
 	text-shadow: var(--input-shadow);
+}
+
+.nav-file-tag.system3-case-conflict {
+	color: var(--text-error);
+}
+
+.relay-read-only-banner-box,
+.relay-not-synced-banner-box,
+.relay-case-conflict-banner-box {
+	background: color-mix(in srgb, var(--background-primary), var(--text-normal) 8%);
+	padding-inline-end: var(--scrollbar-width, 12px);
+}
+
+.relay-read-only-banner,
+.relay-not-synced-banner,
+.relay-case-conflict-banner {
+	padding: var(--file-margins);
+	padding-block: 6px;
+	color: var(--text-muted);
+	background: transparent;
+	font-size: var(--font-ui-small);
+	line-height: 1.5;
+	cursor: default;
+}
+
+.workspace-leaf-content:has(> .view-content > .is-readable-line-width) :is(.relay-read-only-banner, .relay-not-synced-banner, .relay-case-conflict-banner) > span {
+	display: block;
+	width: max-content;
+	min-width: min(100%, var(--file-line-width));
+	max-width: 100%;
+	margin-inline: auto;
+}
+
+/* The case-conflict banner: one line, "(more info)" to the explanation, and a dismissal. */
+.relay-case-conflict-line {
+	display: flex;
+	align-items: flex-start;
+	gap: var(--size-4-2);
+}
+.workspace-leaf-content:has(> .view-content > .is-readable-line-width) .relay-case-conflict-banner > .relay-case-conflict-line {
+	width: max-content;
+	min-width: min(100%, var(--file-line-width));
+	max-width: 100%;
+	margin-inline: auto;
+}
+.relay-case-conflict-text {
+	flex: 1;
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+.relay-case-conflict-link {
+	display: inline;
+	height: auto;
+	padding: 0;
+	border: 0;
+	background: none;
+	box-shadow: none;
+	color: inherit;
+	font: inherit;
+	text-decoration: underline;
+	cursor: pointer;
+}
+.relay-case-conflict-close {
+	flex: 0 0 auto;
+	width: 22px;
+	height: 22px;
+	padding: 0;
+	margin-top: -1px;
+	color: inherit;
+	box-shadow: none;
+}
+
+.relay-banner-context {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.3em;
+	vertical-align: bottom;
+	color: var(--text-normal);
+	white-space: nowrap;
+}
+
+.relay-banner-context-icon {
+	display: inline-flex;
+	--icon-size: 1em;
+}
+
+/* The read-only indicator occupies Obsidian's native mode-button slot. */
+.workspace-leaf-content.relay-read-only .view-actions:has(> .relay-reader-action) > .system3-view-action {
+	display: none;
+}
+.workspace-leaf-content.relay-read-only .view-actions > .relay-reader-action {
+	color: var(--interactive-accent);
+	cursor: default;
+}
+.workspace-leaf-content.relay-read-only .view-actions > .relay-reader-action:hover {
+	background-color: transparent;
+}
+/* Disabled native inputs can still receive touch feedback in WebKit. */
+.workspace-leaf-content.relay-read-only input.task-list-item-checkbox:disabled {
+	pointer-events: none;
+}
+/* Keep a native mode button invisible until it can be replaced before paint. */
+.workspace-leaf-content.relay-read-only .view-actions > button.view-action:is(
+	:has(> svg.lucide-book-open),
+	:has(> svg.lucide-edit-3),
+	[aria-label^="Current view:"]
+) {
+	visibility: hidden;
+}
+
+/* A banner that renders its own content handles its own clicks. */
+.relay-banner-rendered {
+	cursor: default;
+}
+
+.relay-read-only-header-label,
+.relay-read-only-header-button,
+.relay-not-synced-header-label,
+.relay-case-conflict-header-label {
+	padding: 2px 8px;
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+}
+
+.relay-read-only-header-label {
+	flex: 0 0 auto;
+	white-space: nowrap;
+}
+
+button.relay-banner-action,
+button.relay-read-only-header-button {
+	display: inline;
+	width: auto;
+	height: auto;
+	margin: 0;
+	border: 0;
+	border-radius: 0;
+	background: none;
+	box-shadow: none;
+	color: var(--text-normal);
+	font-family: inherit;
+	text-decoration: underline;
+	text-underline-offset: 2px;
+	cursor: pointer;
+}
+
+button.relay-banner-action {
+	padding: 0;
+	font-size: inherit;
+	line-height: inherit;
+}
+
+button.relay-read-only-header-button {
+	flex: 0 0 auto;
+	padding: 2px 4px;
+	white-space: nowrap;
+}
+
+button.relay-banner-action:is(:hover, :active, .mobile-tap),
+button.relay-read-only-header-button:is(:hover, :active, .mobile-tap) {
+	background: none;
+	box-shadow: none;
+	color: var(--text-accent-hover);
+}
+
+button.relay-banner-action:focus-visible,
+button.relay-read-only-header-button:focus-visible {
+	outline: 2px solid var(--interactive-accent);
+	outline-offset: 2px;
 }
 
 .nav-file-title.system3-conflict::after {
@@ -258,7 +485,7 @@
 
 .nav-folder > .nav-folder-children.system3-live {
 	border-inline-start: var(--nav-indentation-guide-width) solid
-		var(--color-accent) !important;
+		var(--color-accent);
 }
 
 .nav-file.system3-connected {
@@ -283,8 +510,7 @@
 .file-diff__link {
 	border-radius: 0.1875rem;
 	color: var(--link-color);
-	text-decoration-line: underline;
-	text-decoration-thickness: var(--link-decoration-thickness, auto);
+	text-decoration: underline;
 	text-underline-offset: 0.125em;
 }
 
@@ -295,11 +521,11 @@
 .file-diff__link--unresolved {
 	background-color: color-mix(in srgb, var(--text-error) 10%, transparent);
 	color: var(--link-unresolved-color, var(--text-error));
-	text-decoration-style: dotted;
-	text-decoration-color: var(--link-unresolved-color, var(--text-error));
 }
 
 .file-diff__link-warning {
+	--icon-size: 16px;
+	--icon-stroke-width: 2px;
 	display: inline-flex;
 	vertical-align: text-bottom;
 }
@@ -356,11 +582,11 @@
 }
 
 .no-decoration {
-	text-decoration-line: none;
+	text-decoration: none;
 }
 
 .no-decoration:hover {
-	text-decoration-line: none;
+	text-decoration: none;
 }
 
 .text-xxs {
@@ -383,5 +609,456 @@
 
 /* Fix button width on mobile in setting items for our components */
 .is-phone .modal .setting-item-control button.system3-button {
-	width: auto !important;
+	width: auto;
+}
+
+/* Held-deletion decision modal: a fixed-width confirmation dialog whose
+   size does not depend on the burst — the path list sits behind a
+   collapsed disclosure and scrolls within a fixed cap. */
+.system3-gated-deletions-modal {
+	width: min(30rem, 90vw);
+}
+
+/* The title must clear the modal's absolutely-positioned close control,
+   and a folder name with no break points must still wrap. */
+.system3-gated-deletions-modal .modal-title {
+	padding-inline-end: var(--size-4-8);
+	overflow-wrap: anywhere;
+}
+
+.system3-gated-deletions-consequences {
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+}
+
+.system3-gated-deletions-details {
+	margin: var(--size-4-3) 0 0;
+}
+
+.system3-gated-deletions-details > summary {
+	cursor: pointer;
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+	user-select: none;
+}
+
+.system3-gated-deletions-details > summary:focus-visible {
+	outline: 2px solid var(--interactive-accent);
+	outline-offset: 2px;
+	border-radius: var(--radius-s);
+}
+
+.system3-gated-deletions-list {
+	max-height: 10em;
+	overflow-y: auto;
+	margin: var(--size-4-2) 0 0;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-s);
+	background: var(--background-primary);
+}
+
+/* Rows read as a table: zebra striping, cell padding, and full vault
+   paths with the directory muted so the filename stays scannable. */
+.system3-gated-deletions-path {
+	display: flex;
+	font-family: var(--font-monospace);
+	font-size: var(--font-ui-smaller);
+	line-height: 1.5;
+	padding: var(--size-2-2) var(--size-4-2);
+	white-space: nowrap;
+}
+
+.system3-gated-deletions-path:nth-child(even) {
+	background: var(--background-secondary);
+}
+
+.system3-gated-deletions-path-dir {
+	color: var(--text-faint);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	flex: 0 1 auto;
+}
+
+.system3-gated-deletions-path-name {
+	color: var(--text-normal);
+	flex: none;
+}
+
+/* Note state inspector — debugging strip in the sync-status sidebar showing
+   per-note merge state: HSM state path, disk write/ingest lanes, and store
+   convergence. */
+.system3-note-state {
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-m);
+	padding: var(--size-2-3) var(--size-4-2);
+	margin: var(--size-4-2) 0;
+	font-size: var(--font-ui-small);
+	background: var(--background-secondary);
+}
+
+.system3-note-state-header {
+	display: flex;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: var(--size-4-2);
+	margin-bottom: var(--size-2-2);
+}
+
+.system3-note-state-title {
+	font-size: var(--font-ui-smaller);
+	font-weight: var(--font-semibold);
+	color: var(--text-muted);
+	text-transform: uppercase;
+	letter-spacing: 0.05em;
+}
+
+.system3-note-state-pill {
+	flex: none;
+	padding: 0 var(--size-4-1);
+	border-radius: var(--radius-l);
+	border: 1px solid var(--background-modifier-border);
+	font-size: var(--font-ui-smaller);
+	white-space: nowrap;
+}
+
+.system3-note-state-row {
+	display: flex;
+	justify-content: space-between;
+	gap: var(--size-4-2);
+	padding: 1px 0;
+	line-height: 1.4;
+}
+
+.system3-note-state-label {
+	color: var(--text-muted);
+	flex: none;
+}
+
+.system3-note-state-value {
+	text-align: right;
+	overflow-wrap: anywhere;
+}
+
+.system3-note-state-mono {
+	font-family: var(--font-monospace);
+	font-size: var(--font-ui-smaller);
+}
+
+.system3-note-state-ok {
+	color: var(--color-green);
+}
+
+.system3-note-state-warn {
+	color: var(--color-yellow);
+}
+
+.system3-note-state-bad {
+	color: var(--color-red);
+}
+
+.system3-note-state-muted {
+	color: var(--text-faint);
+}
+
+/* Canvas presence: every peer cursor is drawn on this one surface over
+ * the wrapper, so nothing per cursor exists for the page to style or
+ * layer. Peers' selections, moving nodes, and connections are Obsidian's
+ * own elements, so they use Obsidian's styles. */
+canvas.relay-canvas-presence {
+	position: absolute;
+	left: 0;
+	top: 0;
+	pointer-events: none;
+	z-index: 100000;
+}
+
+/* Peers' active states are Obsidian's own state classes mirrored under a
+ * peer prefix. Each rule below copies Obsidian's rule for that state with
+ * the peer's color in place of the accent. A selected card or edge is
+ * `is-focused` (one item) or `is-selected` (several). */
+.canvas-node.relay-peer-is-focused .canvas-node-container,
+.canvas-node.relay-peer-is-selected .canvas-node-container {
+	border-color: var(--relay-presence-color);
+	box-shadow:
+		var(--shadow-stationary),
+		0 0 0 2px var(--relay-presence-color);
+}
+
+.canvas-edges g.relay-peer-is-focused path.canvas-display-path {
+	stroke: var(--relay-presence-color);
+	stroke-width: calc(5.5px * var(--zoom-multiplier));
+}
+
+.canvas-edges g.relay-peer-is-focused path.canvas-interaction-path {
+	stroke: color-mix(in oklch, var(--relay-presence-color) 15%, transparent);
+}
+
+.canvas-edges g.relay-peer-is-focused polygon.canvas-path-end {
+	stroke: var(--relay-presence-color);
+	fill: var(--relay-presence-color);
+}
+
+/* A node a peer is dragging or resizing is the local node element moved
+ * to the peer's live geometry; it wears Obsidian's drag shadow, and with
+ * the focused ring in the peer's color when the peer also has it focused. */
+.canvas-node.relay-peer-is-dragging .canvas-node-container {
+	box-shadow: var(--shadow-drag);
+}
+
+.canvas-node.relay-peer-is-focused.relay-peer-is-dragging .canvas-node-container,
+.canvas-node.relay-peer-is-selected.relay-peer-is-dragging .canvas-node-container {
+	box-shadow:
+		var(--shadow-drag),
+		0 0 0 2px var(--relay-presence-color);
+}
+
+/* A borrowed edge draws with Obsidian's paths but is not in the canvas's
+ * edge map, so it must never be hovered, clicked, or grabbed. */
+.canvas-edges g.relay-presence-edge,
+.canvas-edges g.relay-presence-edge * {
+	pointer-events: none !important;
+}
+
+/* A NAME CONFLICT pill that explains itself reads as a button. */
+.nav-file-tag.system3-pill-button {
+	cursor: pointer;
+}
+.nav-file-tag.system3-pill-button:hover,
+.nav-file-tag.system3-pill-button:focus-visible {
+	color: var(--text-normal);
+	background-color: var(--background-modifier-hover);
+}
+
+/* The explanation behind the pill and banner: both spellings with the
+   letters that differ marked and where each one is, then why, and the fix. */
+.modal.relay-case-conflict-modal {
+	width: min(480px, calc(100vw - 48px));
+}
+.relay-case-conflict-info {
+	font-size: var(--font-ui-small);
+	line-height: 1.5;
+}
+.relay-case-conflict-names {
+	display: flex;
+	flex-direction: column;
+	gap: var(--size-4-2);
+	margin: 0 0 var(--size-4-3);
+	padding: var(--size-4-2) var(--size-4-3);
+	border-radius: var(--radius-m);
+	background: var(--background-secondary);
+}
+.relay-case-conflict-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--size-4-2);
+	min-width: 0;
+}
+.relay-case-name {
+	color: var(--text-normal);
+	font-weight: var(--font-medium);
+	overflow-wrap: anywhere;
+}
+.relay-case-diff {
+	background: color-mix(in srgb, var(--text-error) 22%, transparent);
+	color: var(--text-normal);
+	border-radius: 3px;
+	padding: 0 1px;
+	font-weight: var(--font-bold);
+	box-shadow: inset 0 -2px 0 var(--text-error);
+}
+.relay-case-conflict-status {
+	color: var(--text-muted);
+	white-space: nowrap;
+}
+.relay-case-conflict-body {
+	margin: 0 0 var(--size-4-2);
+	color: var(--text-muted);
+}
+.relay-case-conflict-fix {
+	margin: 0 0 var(--size-4-2);
+	color: var(--text-normal);
+}
+.relay-case-conflict-docs {
+	font-size: var(--font-ui-small);
+}
+.relay-case-conflict-modal .modal-button-container {
+	margin-top: var(--size-4-4);
+}
+.relay-rename-prompt input {
+	width: 100%;
+}
+
+.markdown-source-view.mod-cm6 {
+	--relay-conflict-ours: var(--color-green);
+	--relay-conflict-remove: var(--color-red);
+}
+
+/* A change as a pull request shows it: red for the note's lines that would go, green for the lines that would come, the words that differ marked in both, a sign in the margin. */
+.cm-line.relay-conflict-diff {
+	position: relative;
+}
+
+.cm-line.relay-conflict-diff.is-del {
+	background-color: color-mix(in srgb, var(--relay-conflict-remove) 12%, var(--background-primary));
+}
+
+.cm-line.relay-conflict-diff.is-add {
+	background-color: color-mix(in srgb, var(--relay-conflict-ours) 12%, var(--background-primary));
+}
+
+.cm-line.relay-conflict-diff::before {
+	position: absolute;
+	left: -16px;
+	width: 12px;
+	text-align: center;
+	font-family: var(--font-monospace);
+	font-size: 0.85em;
+	text-indent: 0;
+}
+
+.cm-line.relay-conflict-diff.is-del::before {
+	content: "−";
+	color: var(--relay-conflict-remove);
+}
+
+.cm-line.relay-conflict-diff.is-add::before {
+	content: "+";
+	color: var(--relay-conflict-ours);
+}
+
+.relay-conflict-word.is-del {
+	background-color: color-mix(in srgb, var(--relay-conflict-remove) 30%, transparent);
+	border-radius: 2px;
+}
+
+.relay-conflict-word.is-add {
+	background-color: color-mix(in srgb, var(--relay-conflict-ours) 30%, transparent);
+	border-radius: 2px;
+}
+
+/* The situation box above the note: what happened, how much is left, the whole-file choices. It stays while the note scrolls and folds to its title. */
+.view-content.relay-has-conflict-box {
+	display: flex;
+	flex-direction: column;
+}
+
+.view-content.relay-has-conflict-box > .markdown-source-view,
+.view-content.relay-has-conflict-box > .markdown-reading-view {
+	flex: 1 1 auto;
+	min-height: 0;
+}
+
+.relay-conflict-box {
+	flex: 0 0 auto;
+	width: var(--relay-note-column-width, auto);
+	margin: 10px 16px 4px;
+	margin-left: var(--relay-note-column-left, 16px);
+	padding: 8px 12px 10px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-m, 8px);
+	background: var(--background-secondary);
+	font-family: var(--font-interface);
+}
+
+.relay-conflict-head {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	cursor: pointer;
+	user-select: none;
+}
+
+.relay-conflict-chevron {
+	display: inline-flex;
+	color: var(--text-muted);
+	transition: transform 120ms ease;
+}
+
+.relay-conflict-box.is-collapsed .relay-conflict-chevron {
+	transform: rotate(-90deg);
+}
+
+.relay-conflict-title {
+	flex: 1 1 auto;
+	font-weight: 600;
+	font-size: var(--font-ui-medium, 15px);
+}
+
+.relay-conflict-status {
+	flex: 0 0 auto;
+	padding: 2px 8px;
+	border-radius: 999px;
+	font-size: var(--font-ui-smaller, 12px);
+	font-variant-numeric: tabular-nums;
+	background: var(--background-modifier-hover);
+	color: var(--text-normal);
+}
+
+.relay-conflict-status:empty {
+	display: none;
+}
+
+.relay-conflict-body {
+	padding: 6px 0 0 22px;
+}
+
+.relay-conflict-box.is-collapsed .relay-conflict-body {
+	display: none;
+}
+
+.relay-conflict-box.is-collapsed {
+	padding-bottom: 8px;
+}
+
+.relay-conflict-text {
+	margin: 0 0 8px;
+	font-size: var(--font-ui-small, 13px);
+	color: var(--text-muted);
+	line-height: 1.5;
+}
+
+.relay-conflict-options {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: flex-end;
+	gap: 8px;
+}
+
+.relay-stash-toolbar {
+	flex: 0 0 auto;
+	display: flex;
+	justify-content: flex-end;
+	width: var(--relay-note-column-width, auto);
+	margin: 0 24px;
+	margin-left: var(--relay-note-column-left, 24px);
+	padding: 8px 0 10px;
+	font: var(--font-ui-small) var(--font-interface);
+	color: var(--text-muted);
+}
+.relay-stash-toggle { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+.relay-stash-toggle .checkbox-container { transform: none; }
+.relay-stash-review .inline-title, .relay-stash-review .view-header-title { pointer-events: none; }
+.relay-stash-review .view-action[aria-label^="Current view:"] { display: none; }
+
+/* The review content already starts below the mobile navigation header. */
+.is-mobile .relay-stash-review .markdown-source-view.mod-cm6 .cm-scroller {
+	padding-block-start: var(--size-4-2) !important;
+}
+.is-mobile .relay-stash-review .view-content {
+	padding-top: var(--relay-note-header-inset, 0px);
+	padding-left: 0;
+	padding-right: 0;
+}
+
+.relay-conflict-box.is-dismissible .relay-conflict-body { padding-left: 0; }
+.relay-conflict-close.clickable-icon {
+	flex: 0 0 auto;
+	padding: var(--size-4-1);
+	box-shadow: none;
+	background: transparent;
+}
+
+.menu.system3-sync-status-folder-menu {
+	right: auto;
 }

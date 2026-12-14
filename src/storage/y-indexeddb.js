@@ -10,6 +10,73 @@ const customStoreName = 'custom'
 const updatesStoreName = 'updates'
 const historyStoreName = 'history'
 const DB_VERSION = 2
+const DESTROY_DRAIN_TIMEOUT_MS = 2000
+/** @type {Array<[string, IDBObjectStoreParameters?]>} */
+const requiredStores = [
+  [updatesStoreName, { autoIncrement: true }],
+  [customStoreName],
+  [historyStoreName, { autoIncrement: true }]
+]
+
+/** @param {IDBDatabase} db */
+const createMissingStores = db => {
+  for (const [storeName, options] of requiredStores) {
+    if (!db.objectStoreNames.contains(storeName)) {
+      if (options) {
+        db.createObjectStore(storeName, options)
+      } else {
+        db.createObjectStore(storeName)
+      }
+    }
+  }
+}
+
+/** @param {{ name?: unknown } | null | undefined} err */
+const isVersionError = err => err && err.name === 'VersionError'
+
+/**
+ * @param {string} name
+ * @param {number|undefined} version
+ * @return {Promise<IDBDatabase>}
+ */
+const openDbRequest = (name, version) => new Promise((resolve, reject) => {
+  let abandoned = false
+  const request = version === undefined
+    ? indexedDB.open(name)
+    : indexedDB.open(name, version)
+  request.onupgradeneeded = event => {
+    createMissingStores(/** @type {IDBOpenDBRequest} */ (event.target).result)
+  }
+  request.onblocked = () => {
+    abandoned = true
+    const error = new Error(`indexedDB.open blocked for ${name}`)
+    idbWarn(error.message)
+    reject(error)
+  }
+  request.onerror = () => reject(request.error || new Error(`indexedDB.open failed for ${name}`))
+  request.onsuccess = () => {
+    if (abandoned) {
+      request.result.close()
+      return
+    }
+    resolve(request.result)
+  }
+})
+
+/**
+ * Opens the persistence DB at this release's target version. If the browser
+ * reports that the DB is newer than this build, reopen the current version and
+ * rely on additive store compatibility.
+ *
+ * @param {string} name
+ * @return {Promise<IDBDatabase>}
+ */
+export const openIndexeddbPersistenceDb = name =>
+  openDbRequest(name, DB_VERSION).catch((/** @type {{ name?: unknown } | null | undefined} */ err) => {
+    if (!isVersionError(err)) throw err
+    idbWarn(`indexedDB.open(${name}, ${DB_VERSION}) hit VersionError; reopening current version`)
+    return openDbRequest(name, undefined)
+  })
 
 /**
  * Compare two Uint8Arrays for equality
@@ -55,7 +122,7 @@ export const RUNTIME_TRIM_SIZE = 50
  */
 export const fetchUpdates = (idbPersistence, beforeApplyUpdatesCallback = () => {}, afterApplyUpdatesCallback = () => {}) => {
   const [updatesStore] = idb.transact(/** @type {IDBDatabase} */ (idbPersistence.db), [updatesStoreName]) // , 'readonly')
-  return idb.getAll(updatesStore, idb.createIDBKeyRangeLowerBound(idbPersistence._dbref, false)).then(updates => {
+  return idb.getAll(updatesStore, idb.createIDBKeyRangeLowerBound(idbPersistence._dbref, false)).then((/** @type {Uint8Array[]} */ updates) => {
     if (!idbPersistence._destroyed) {
       beforeApplyUpdatesCallback(updatesStore)
       // Validate each update on a throwaway doc BEFORE applying to the real doc.
@@ -76,7 +143,7 @@ export const fetchUpdates = (idbPersistence, beforeApplyUpdatesCallback = () => 
       }, idbPersistence, false)
     }
   })
-    .then(() => idb.getLastKey(updatesStore).then(lastKey => { idbPersistence._dbref = lastKey + 1 }))
+    .then(() => idb.getLastKey(updatesStore).then((/** @type {number} */ lastKey) => { idbPersistence._dbref = lastKey + 1 }))
     .then(() => idb.count(updatesStore).then(cnt => {
       idbPersistence._dbsize = cnt
       metrics.setDbSize(idbPersistence.name, cnt)
@@ -125,7 +192,7 @@ export class IndexeddbPersistence extends Observable {
   /**
    * @param {string} name
    * @param {Y.Doc} doc
-   * @param {{ scope: string, trackedOrigins: Set<any>, captureTimeout?: number }|null} [captureOpts] - OpCapture config (null = no capture)
+   * @param {{ scope: string|string[], scopeType?: 'map'|'text', trackedOrigins: Set<any>, captureTimeout?: number }|null} [captureOpts] - OpCapture config (null = no capture); scopeType 'map' resolves Y.Map roots (folder membership capture)
    * @param {string|null} [migrateFrom] - Old DB name to migrate data from (one-time, then deleted)
    * @param {import('../TimeProvider').TimeProvider} timeProvider
    */
@@ -148,8 +215,19 @@ export class IndexeddbPersistence extends Observable {
     this.db = null
     this.synced = false
     this._syncFailed = false
+    /** @type {Error|null} */
     this._syncError = null
+    /** @type {Error|null} */
+    this._destroyError = null
+    /** @type {((reason?: unknown) => void)|null} */
+    this._rejectDbForDestroy = null
+    /** @type {((err?: Error) => void)|null} */
+    this._rejectWhenSynced = null
+    /** @type {Promise<void>|null} */
+    this._destroyPromise = null
+    /** @type {boolean|undefined} */
     this._serverSynced = undefined
+    /** @type {"local"|"remote"|undefined} */
     this._origin = undefined
     /**
      * OpCapture instance managed by this persistence.
@@ -157,27 +235,11 @@ export class IndexeddbPersistence extends Observable {
      * @type {OpCapture|null}
      */
     this.opCapture = null
-    // Open IDB with explicit version to support schema migrations.
-    // The 'history' store holds serialized OpCapture entries.
+    this._openDb = openIndexeddbPersistenceDb(name)
+    /** @type {Promise<IDBDatabase>} */
     this._db = new Promise((resolve, reject) => {
-      const request = indexedDB.open(name, DB_VERSION)
-      request.onupgradeneeded = (event) => {
-        const db = /** @type {IDBDatabase} */ (event.target.result)
-        if (!db.objectStoreNames.contains(updatesStoreName)) {
-          db.createObjectStore(updatesStoreName, { autoIncrement: true })
-        }
-        if (!db.objectStoreNames.contains(customStoreName)) {
-          db.createObjectStore(customStoreName)
-        }
-        if (!db.objectStoreNames.contains(historyStoreName)) {
-          db.createObjectStore(historyStoreName, { autoIncrement: true })
-        }
-      }
-      request.onblocked = () => {
-        idbWarn(`indexedDB.open blocked for ${name}`)
-      }
-      request.onerror = () => reject(request.error || new Error(`indexedDB.open failed for ${name}`))
-      request.onsuccess = () => resolve(request.result)
+      this._rejectDbForDestroy = reject
+      this._openDb.then(resolve, reject)
     })
     /**
      * @type {Promise<IndexeddbPersistence>}
@@ -193,17 +255,26 @@ export class IndexeddbPersistence extends Observable {
       }
       const onSynced = () => {
         this.off('failed', onFailed)
+        this._rejectWhenSynced = null
         resolve(this)
       }
+      /** @param {Error} [err] */
       const onFailed = (err) => {
         this.off('synced', onSynced)
+        this._rejectWhenSynced = null
         reject(err || this._syncError || new Error(`IndexedDB sync failed for ${this.name}`))
+      }
+      this._rejectWhenSynced = (/** @type {Error} [err] */ err) => {
+        this.off('synced', onSynced)
+        this.off('failed', onFailed)
+        reject(err || new Error(`IndexedDB persistence destroyed before sync completed for ${this.name}`))
       }
       this.on('synced', onSynced)
       this.on('failed', onFailed)
     })
+    this.whenSynced.catch(() => {})
 
-    this._db.catch((err) => {
+    this._db.catch((/** @type {unknown} */ err) => {
       this._failSync(err)
     })
 
@@ -225,6 +296,9 @@ export class IndexeddbPersistence extends Observable {
         // Capture any in-memory state before loading from IDB
         pendingState = Y.encodeStateAsUpdate(doc)
       }
+      /**
+       * @param {IDBObjectStore} updatesStore
+       */
       const afterApplyUpdatesCallback = (updatesStore) => {
         if (this._destroyed) return this
         // After loading from IDB, check if pending state had anything new
@@ -252,10 +326,12 @@ export class IndexeddbPersistence extends Observable {
             this.emit('synced', [this])
           }
         })
-        .catch((err) => {
+        .catch((/** @type {unknown} */ err) => {
           this._failSync(err)
         })
       }) // migrationDone
+    }).catch((/** @type {unknown} */ err) => {
+      this._failSync(err)
     })
     /**
      * Timeout in ms until data is merged and persisted in idb.
@@ -267,10 +343,13 @@ export class IndexeddbPersistence extends Observable {
     this._storeTimeoutId = null
     /**
      * Track pending write operations for proper teardown.
-     * @type {Set<Promise<any>>}
+     * @type {Set<Promise<unknown>>}
      */
     this._pendingWrites = new Set()
     this._compactionRequested = false
+    this._rewriting = false
+    /** @type {Promise<void>} */
+    this._rewriteQueue = Promise.resolve()
     /**
      * Track pending compaction operation for proper teardown.
      * @type {Promise<void>|null}
@@ -278,7 +357,7 @@ export class IndexeddbPersistence extends Observable {
     this._pendingCompaction = null
     /**
      * @param {Uint8Array} update
-     * @param {any} origin
+     * @param {unknown} origin
      */
     this._storeUpdate = (update, origin) => {
       if (this.db && origin !== this) {
@@ -289,10 +368,7 @@ export class IndexeddbPersistence extends Observable {
         }
         const [updatesStore] = idb.transact(/** @type {IDBDatabase} */ (this.db), [updatesStoreName])
         const writePromise = idb.addAutoKey(updatesStore, update)
-        this._pendingWrites.add(writePromise)
-        writePromise.finally(() => {
-          this._pendingWrites.delete(writePromise)
-        })
+        this._trackWrite(writePromise)
         ++this._dbsize
         metrics.setDbSize(this.name, this._dbsize)
         const trimSize = this.synced ? RUNTIME_TRIM_SIZE : STARTUP_TRIM_SIZE
@@ -309,7 +385,7 @@ export class IndexeddbPersistence extends Observable {
   /**
    * Override once to handle race condition where event might have already fired
    * @param {string} name
-   * @param {function} f
+   * @param {(...args: unknown[]) => void} f
    */
   once (name, f) {
     if (name === 'synced' && this.synced) {
@@ -324,6 +400,7 @@ export class IndexeddbPersistence extends Observable {
     return super.once(name, f)
   }
 
+  /** @param {unknown} err */
   _failSync (err) {
     if (this._destroyed || this._syncFailed) return
     this._syncFailed = true
@@ -332,15 +409,79 @@ export class IndexeddbPersistence extends Observable {
     this.emit('failed', [this._syncError])
   }
 
+  /** @param {Promise<unknown>} p */
+  _trackWrite (p) {
+    this._pendingWrites.add(p)
+    p.then(
+      () => this._pendingWrites.delete(p),
+      () => this._pendingWrites.delete(p)
+    )
+  }
+
+  /**
+   * @param {Promise<unknown>} promise
+   * @return {Promise<boolean>}
+   */
+  _settleOrTimeout (promise) {
+    return new Promise(resolve => {
+      let finished = false
+      /** @param {boolean} settled */
+      const finish = (settled) => {
+        if (finished) return
+        finished = true
+        this.timeProvider.clearTimeout(timer)
+        resolve(settled)
+      }
+      const timer = this.timeProvider.setTimeout(() => finish(false), DESTROY_DRAIN_TIMEOUT_MS)
+      promise.then(
+        () => finish(true),
+        () => finish(true)
+      )
+    })
+  }
+
+  async _drainPendingWritesForDestroy () {
+    while (this._pendingWrites.size > 0) {
+      const pendingWrites = Promise.allSettled(Array.from(this._pendingWrites)).then(() => {})
+      const drained = await this._settleOrTimeout(pendingWrites)
+      if (!drained) return
+    }
+  }
+
+  async _drainCompactionForDestroy () {
+    if (!this._pendingCompaction) return
+    await this._settleOrTimeout(
+      this._pendingCompaction.catch((/** @type {unknown} */ err) => {
+        idbWarn(`compaction failed during destroy for ${this.name}:`, err)
+      })
+    )
+  }
+
+  /** @param {IDBDatabase} db */
+  _closeDb (db) {
+    // lib0/indexeddb.openDB sets `db.onversionchange = () => db.close()`. The
+    // arrow function captures the surrounding module's lexical scope. Even
+    // after db.close(), Chrome's "Pending activities" tracker keeps the
+    // listener registered and pins the V8 context (and every class defined in
+    // the plugin module with it) until the listener is cleared. Clearing
+    // onversionchange and the other handlers explicitly lets the IDBDatabase
+    // graph go away on the next GC cycle.
+    db.onversionchange = null
+    db.onerror = null
+    db.onabort = null
+    db.onclose = null
+    db.close()
+  }
+
   /**
    * Load capture entries from the history object store.
-   * @return {Promise<Array<{k: number, v: any}>>}
+   * @return {Promise<Array<{k: number, v: import('../merge-hsm/undo').SerializedCapturedOp}>>}
    * @private
    */
   async _loadCaptureEntries () {
     const db = await this._db
     const [store] = idb.transact(db, [historyStoreName], 'readonly')
-    return idb.getAllKeysValues(store)
+    return /** @type {Promise<Array<{k: number, v: import('../merge-hsm/undo').SerializedCapturedOp}>>} */ (idb.getAllKeysValues(store))
   }
 
   /**
@@ -352,7 +493,18 @@ export class IndexeddbPersistence extends Observable {
    */
   async _initCapture () {
     const saved = await this._loadCaptureEntries()
-    const scope = this.doc.getText(this._captureOpts.scope)
+    // scope: string | string[]; scopeType 'map' resolves Y.Map roots
+    // (folder membership capture), default resolves a Y.Text root
+    // (document content capture).
+    const scopeNames = Array.isArray(this._captureOpts.scope)
+      ? this._captureOpts.scope
+      : [this._captureOpts.scope]
+    const resolved = scopeNames.map(name =>
+      this._captureOpts.scopeType === 'map'
+        ? this.doc.getMap(name)
+        : this.doc.getText(name)
+    )
+    const scope = resolved.length === 1 ? resolved[0] : resolved
 
     if (saved.length > 0) {
       this.opCapture = OpCapture.restore(
@@ -369,36 +521,32 @@ export class IndexeddbPersistence extends Observable {
           const [store] = idb.transact(db, [historyStoreName])
           return idb.addAutoKey(store, serialized)
         })
-        this._pendingWrites.add(p)
-        p.finally(() => this._pendingWrites.delete(p))
+        this._trackWrite(p)
         return p
       },
       update: (key, serialized) => {
         const p = this._db.then(db => {
           const [store] = idb.transact(db, [historyStoreName])
-          return idb.put(store, serialized, key)
+          return /** @type {Promise<void>} */ (idb.put(store, serialized, key))
         })
-        this._pendingWrites.add(p)
-        p.finally(() => this._pendingWrites.delete(p))
+        this._trackWrite(p)
         return p
       },
       remove: (keys) => {
         if (keys.length === 0) return Promise.resolve()
         const p = this._db.then(db => {
           const [store] = idb.transact(db, [historyStoreName])
-          return Promise.all(keys.map(k => idb.del(store, k)))
+          return /** @type {Promise<void>} */ (Promise.all(keys.map(k => idb.del(store, k))))
         })
-        this._pendingWrites.add(p)
-        p.finally(() => this._pendingWrites.delete(p))
+        this._trackWrite(p)
         return p
       },
       clear: () => {
         const p = this._db.then(db => {
           const [store] = idb.transact(db, [historyStoreName])
-          return idb.rtop(store.clear())
+          return /** @type {Promise<void>} */ (idb.rtop(store.clear()))
         })
-        this._pendingWrites.add(p)
-        p.finally(() => this._pendingWrites.delete(p))
+        this._trackWrite(p)
         return p
       }
     }
@@ -406,13 +554,13 @@ export class IndexeddbPersistence extends Observable {
 
   _scheduleCompaction () {
     this._compactionRequested = true
-    if (this._destroyed) return
+    if (this._destroyed || this._rewriting) return
     if (this._storeTimeoutId !== null) {
       this.timeProvider.clearTimeout(this._storeTimeoutId)
     }
     this._storeTimeoutId = this.timeProvider.setTimeout(() => {
       this._storeTimeoutId = null
-      this._requestCompaction().catch(err => {
+      this._requestCompaction().catch((/** @type {unknown} */ err) => {
         idbWarn(`compaction failed for ${this.name}:`, err)
       })
     }, this._storeTimeout)
@@ -422,7 +570,7 @@ export class IndexeddbPersistence extends Observable {
     if (this._pendingCompaction) return this._pendingCompaction
     this._pendingCompaction = Promise.resolve()
       .then(async () => {
-        if (!this._compactionRequested || this._destroyed || !this.db) return
+        if (!this._compactionRequested || this._destroyed || this._rewriting || !this.db) return
         this._compactionRequested = false
         while (this._pendingWrites.size > 0) {
           await Promise.all(Array.from(this._pendingWrites))
@@ -440,59 +588,61 @@ export class IndexeddbPersistence extends Observable {
     return this._pendingCompaction
   }
 
-  async destroy () {
-    if (this._storeTimeoutId !== null) {
-      this.timeProvider.clearTimeout(this._storeTimeoutId)
-      this._storeTimeoutId = null
-    }
-    this.doc.off('update', this._storeUpdate)
-    this.doc.off('destroy', this.destroy)
-    this._destroyed = true
-    // Destroy OpCapture (releases keepItem holds, no persistence needed)
-    if (this.opCapture) {
-      this.opCapture.destroy()
-      this.opCapture = null
-    }
-    // If indexedDB.open never resolved, `this.db` is null and queued
-    // writes/compaction are chained on `_db` — awaiting them would
-    // hang destroy forever. Close the db if it eventually resolves.
-    if (!this.db) {
-      this._db.then(db => {
-        db.onversionchange = null
-        db.onerror = null
-        db.onabort = null
-        db.onclose = null
-        db.close()
-      }).catch(() => {})
-      return
-    }
-    // Wait for all pending writes to complete before closing
-    while (this._pendingWrites.size > 0) {
-      await Promise.all(this._pendingWrites)
-    }
-    // Wait for any pending compaction to complete before closing
-    if (this._pendingCompaction) {
-      await this._pendingCompaction
-    }
-    // lib0/indexeddb.openDB sets `db.onversionchange = () => db.close()`. The
-    // arrow function captures the surrounding module's lexical scope. Even
-    // after db.close(), Chrome's "Pending activities" tracker keeps the
-    // listener registered and pins the V8 context (and every class defined in
-    // the plugin module with it) until the listener is cleared. Clearing
-    // onversionchange and the other handlers explicitly lets the IDBDatabase
-    // graph go away on the next GC cycle.
-    this.db.onversionchange = null
-    this.db.onerror = null
-    this.db.onabort = null
-    this.db.onclose = null
-    this.db.close()
-    // Clear the lib0/observable _observers map. The whenSynced promise
-    // registers an `on('synced', ...)` handler that only removes its sibling
-    // `failed` handler when it fires — leaving the synced listener attached
-    // for the lifetime of this instance. Each listener is an arrow whose
-    // closure captures Document/SharedFolder lexical scope, so a forgotten
-    // observer pins the entire plugin module across reload.
-    super.destroy()
+  destroy () {
+    if (this._destroyPromise) return this._destroyPromise
+    this._destroyPromise = (async () => {
+      if (this._storeTimeoutId !== null) {
+        this.timeProvider.clearTimeout(this._storeTimeoutId)
+        this._storeTimeoutId = null
+      }
+      this.doc.off('update', this._storeUpdate)
+      this.doc.off('destroy', this.destroy)
+      this._destroyError = new Error(`IndexedDB persistence destroyed before sync completed for ${this.name}`)
+      this._destroyed = true
+      if (!this.synced && this._rejectWhenSynced) {
+        this._rejectWhenSynced(this._destroyError)
+        this._rejectWhenSynced = null
+      }
+      if (this._rejectDbForDestroy) {
+        this._rejectDbForDestroy(this._destroyError)
+        this._rejectDbForDestroy = null
+      }
+      // Destroy OpCapture (releases keepItem holds, no persistence needed)
+      if (this.opCapture) {
+        this.opCapture.destroy()
+        this.opCapture = null
+      }
+      // If indexedDB.open never resolved, `this.db` is null and queued
+      // writes/compaction are chained on `_db`. Reject those chains so their
+      // callers can unwind, and close the db if the browser eventually opens it.
+      if (!this.db) {
+        this._openDb.then(db => {
+          this._closeDb(db)
+        }).catch(() => {})
+        this._pendingWrites.clear()
+        this._pendingCompaction = null
+        super.destroy()
+        return
+      }
+
+      try {
+        await this._drainPendingWritesForDestroy()
+        await this._drainCompactionForDestroy()
+      } finally {
+        this._closeDb(this.db)
+        this.db = null
+        this._pendingWrites.clear()
+        this._pendingCompaction = null
+        // Clear the lib0/observable _observers map. The whenSynced promise
+        // registers an `on('synced', ...)` handler that only removes its sibling
+        // `failed` handler when it fires — leaving the synced listener attached
+        // for the lifetime of this instance. Each listener is an arrow whose
+        // closure captures Document/SharedFolder lexical scope, so a forgotten
+        // observer pins the entire plugin module across reload.
+        super.destroy()
+      }
+    })()
+    return this._destroyPromise
   }
 
   async clearDocumentData () {
@@ -515,7 +665,7 @@ export class IndexeddbPersistence extends Observable {
       .filter(storeName => this.db.objectStoreNames.contains(storeName))
 
     if (storeNames.length > 0) {
-      await new Promise((resolve, reject) => {
+      await /** @type {Promise<void>} */ (new Promise((resolve, reject) => {
         const tx = this.db.transaction(storeNames, 'readwrite')
         for (const storeName of storeNames) {
           tx.objectStore(storeName).clear()
@@ -523,13 +673,63 @@ export class IndexeddbPersistence extends Observable {
         tx.oncomplete = () => resolve()
         tx.onerror = () => reject(tx.error || new Error(`Failed to clear ${this.name}`))
         tx.onabort = () => reject(tx.error || new Error(`Aborted clearing ${this.name}`))
-      })
+      }))
     }
 
     this._dbref = 0
     this._dbsize = 0
     this._serverSynced = undefined
     this._origin = undefined
+  }
+
+  /**
+   * Cancellation revives tombstones, which an append-only Yjs update cannot
+   * express. Serialize the resulting document in place of the old update
+   * rows. The caller's GC filter retains any historical snapshots.
+   * @param {() => void} mutate
+   */
+  rewriteState (mutate) {
+    const task = this._rewriteQueue.then(() => this._rewriteState(mutate))
+    this._rewriteQueue = task.catch(() => {})
+    return task
+  }
+
+  /** @param {() => void} mutate */
+  async _rewriteState (mutate) {
+    await this.whenSynced
+    this._rewriting = true
+    try {
+      if (this._storeTimeoutId !== null) {
+        this.timeProvider.clearTimeout(this._storeTimeoutId)
+        this._storeTimeoutId = null
+      }
+      if (this._pendingCompaction) await this._pendingCompaction
+      if (!this.db || this._destroyed) throw new Error('Document persistence is closed')
+      mutate()
+      const update = Y.encodeStateAsUpdate(this.doc)
+      const db = this.db
+      /** @type {Promise<void>} */
+      const p = new Promise((resolve, reject) => {
+        const tx = db.transaction([updatesStoreName], 'readwrite')
+        const store = tx.objectStore(updatesStoreName)
+        store.clear()
+        const request = store.add(update)
+        this._dbsize = 1
+        this._compactionRequested = false
+        metrics.setDbSize(this.name, this._dbsize)
+        tx.oncomplete = () => {
+          this._dbref = Number(request.result) + 1
+          resolve()
+        }
+        tx.onerror = () => reject(tx.error)
+        tx.onabort = () => reject(tx.error)
+      })
+      this._trackWrite(p)
+      await p
+    } finally {
+      this._rewriting = false
+      if (this._compactionRequested) this._scheduleCompaction()
+    }
   }
 
   /**
@@ -545,7 +745,7 @@ export class IndexeddbPersistence extends Observable {
 
   /**
    * @param {String | number | ArrayBuffer | Date} key
-   * @return {Promise<String | number | ArrayBuffer | Date | any>}
+   * @return {Promise<unknown>}
    */
   get (key) {
     return this._db.then(db => {
@@ -562,12 +762,9 @@ export class IndexeddbPersistence extends Observable {
   set (key, value) {
     const writePromise = this._db.then(db => {
       const [custom] = idb.transact(db, [customStoreName])
-      return idb.put(custom, value, key)
+      return /** @type {Promise<String | number | ArrayBuffer | Date>} */ (idb.put(custom, value, key))
     })
-    this._pendingWrites.add(writePromise)
-    writePromise.finally(() => {
-      this._pendingWrites.delete(writePromise)
-    })
+    this._trackWrite(writePromise)
     return writePromise
   }
 
@@ -576,10 +773,12 @@ export class IndexeddbPersistence extends Observable {
    * @return {Promise<undefined>}
    */
   del (key) {
-    return this._db.then(db => {
+    const writePromise = this._db.then(db => {
       const [custom] = idb.transact(db, [customStoreName])
-      return idb.del(custom, key)
+      return /** @type {Promise<undefined>} */ (idb.del(custom, key))
     })
+    this._trackWrite(writePromise)
+    return writePromise
   }
 
   /**
@@ -604,7 +803,7 @@ export class IndexeddbPersistence extends Observable {
     const [customStore] = idb.transact(this.db, [customStoreName], 'readonly')
     return idb.get(customStore, 'migratedFrom').then(existing => {
       if (existing === oldName) return // already migrated
-      return new Promise(resolve => {
+      return /** @type {Promise<void>} */ (new Promise(resolve => {
         let finished = false
         // onupgradeneeded fires iff indexedDB.open had to create a new DB at
         // v1 (i.e. oldName did not previously exist). We use it as a sentinel
@@ -626,6 +825,7 @@ export class IndexeddbPersistence extends Observable {
         const req = indexedDB.open(oldName)
         req.onblocked = () => {
           idbWarn(`migration open blocked for ${oldName}`)
+          done()
         }
         req.onerror = () => done()
         req.onupgradeneeded = () => {
@@ -640,11 +840,17 @@ export class IndexeddbPersistence extends Observable {
             // independently; the deleteDatabase attempt races harmlessly.
             oldDb.close()
             const delReq = indexedDB.deleteDatabase(oldName)
-            const finish = () => { markMigrated().finally(done) }
+            let deleteFinished = false
+            const finish = () => {
+              if (deleteFinished) return
+              deleteFinished = true
+              markMigrated().finally(done)
+            }
             delReq.onsuccess = finish
             delReq.onerror = finish
             delReq.onblocked = () => {
               idbWarn(`deleteDatabase blocked for ${oldName}`)
+              finish()
             }
             return
           }
@@ -662,7 +868,8 @@ export class IndexeddbPersistence extends Observable {
           const readTx = oldDb.transaction(storeNames, 'readonly')
           const reads = storeNames.map(name => {
             const store = readTx.objectStore(name)
-            return new Promise((res, rej) => {
+            return /** @type {Promise<{name: string, entries: Array<{key: IDBValidKey, value: unknown}>}>} */ (new Promise((res, rej) => {
+              /** @type {Array<{key: IDBValidKey, value: unknown}>} */
               const entries = []
               const cursor = store.openCursor()
               cursor.onsuccess = () => {
@@ -675,7 +882,7 @@ export class IndexeddbPersistence extends Observable {
                 }
               }
               cursor.onerror = () => rej(cursor.error)
-            })
+            }))
           })
           Promise.all(reads).then(stores => {
             // Write all entries into the new DB, plus migration marker
@@ -703,7 +910,7 @@ export class IndexeddbPersistence extends Observable {
             done()
           })
         }
-      })
+      }))
     })
   }
 
@@ -717,7 +924,7 @@ export class IndexeddbPersistence extends Observable {
 
   /**
    * Mark this document as synced with the server
-   * @return {Promise<any>}
+   * @return {Promise<unknown>}
    */
   async markServerSynced () {
     this._serverSynced = true
@@ -752,7 +959,7 @@ export class IndexeddbPersistence extends Observable {
   /**
    * Set the origin of this document
    * @param {"local" | "remote"} origin
-   * @return {Promise<any>}
+   * @return {Promise<void>}
    */
   async setOrigin (origin) {
     this._origin = origin
@@ -818,7 +1025,7 @@ export class IndexeddbPersistence extends Observable {
    * Initialize document from remote CRDT state if not already initialized.
    * Used for downloaded documents where remoteDoc already has server content.
    * @param {Uint8Array} update - CRDT update from remoteDoc
-   * @param {any} origin - Origin to use for Y.applyUpdate (must differ from `this` so _storeUpdate persists to IDB)
+   * @param {unknown} origin - Origin to use for Y.applyUpdate (must differ from `this` so _storeUpdate persists to IDB)
    * @return {Promise<boolean>} true if initialization happened, false if already initialized
    */
   async initializeFromRemote (update, origin) {

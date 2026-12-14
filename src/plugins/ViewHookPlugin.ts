@@ -1,5 +1,7 @@
+import { sessionOf } from "../conflict-note/editorSession";
 import { MarkdownView } from "obsidian";
 import { getPatcher } from "../Patcher";
+import type { EditorView } from "@codemirror/view";
 import { YText, YTextEvent, Transaction } from "yjs/dist/src/internals";
 import type { Document } from "../Document";
 import type { ViewRenderer } from "./ViewRenderer";
@@ -7,7 +9,7 @@ import { PreviewRenderer } from "./PreviewRenderer";
 import { HasLogging } from "../debug";
 import type { ChangeSpec } from "@codemirror/state";
 import { trackPromise } from "../trackPromise";
-import diff_match_patch from "diff-match-patch";
+import { diffTextChanges } from "../textChanges";
 import { MetadataRenderer } from "./MetadataRenderer";
 
 /**
@@ -16,7 +18,6 @@ import { MetadataRenderer } from "./MetadataRenderer";
  */
 export class ViewHookPlugin extends HasLogging {
 	private view: MarkdownView;
-	// eslint-disable-next-line -- Relay document model, not DOM global.
 	private document: Document;
 	private renderers: ViewRenderer[];
 	private unsubscribes: Array<() => void> = [];
@@ -24,6 +25,8 @@ export class ViewHookPlugin extends HasLogging {
 	private _ytext: YText | null = null;
 	private destroyed = false;
 	private saving = false;
+	private previewRestore?: number;
+	private renderQueued = false;
 
 	constructor(view: MarkdownView, document: Document) {
 		super();
@@ -41,7 +44,7 @@ export class ViewHookPlugin extends HasLogging {
 	}
 
 	private runWithRelaySaving<T>(fn: () => T): T {
-		const view = this.view as any;
+		const view = this.view as MarkdownView & { __relaySaving?: boolean };
 		const hadOwnFlag = Object.prototype.hasOwnProperty.call(view, "__relaySaving");
 		const previous = view.__relaySaving;
 		view.__relaySaving = true;
@@ -75,6 +78,25 @@ export class ViewHookPlugin extends HasLogging {
 		});
 	}
 
+	private get readOnly(): boolean {
+		return this.document.canWriteContent === false ||
+			this.document.hsm?.statePath?.startsWith("active.reading") === true;
+	}
+
+	private restorePreview(): void {
+		const win = this.view.containerEl.ownerDocument.defaultView;
+		if (!win) return;
+		if (this.previewRestore !== undefined) win.clearTimeout(this.previewRestore);
+		// Native checkbox handling also schedules a DOM update. Reparse after it
+		// so neither that tick nor cached section HTML can outlive a denied edit.
+		this.previewRestore = win.setTimeout(() => {
+			this.previewRestore = undefined;
+			if (this.destroyed) return;
+			this.renderAll();
+			this.view.previewMode.rerender(true);
+		}, 0);
+	}
+
 	/**
 	 * Attach the document observer once localDoc is available.
 	 * Waits for the HSM to enter active mode if needed.
@@ -87,21 +109,33 @@ export class ViewHookPlugin extends HasLogging {
 			if (hsm?.awaitState) {
 				await trackPromise(`viewHook:awaitActive:${this.document.guid}`, hsm.awaitState((s) => s.startsWith("active.")));
 			}
+			if (this.destroyed || this.document.destroyed) return;
 			localDoc = this.document.localDoc;
 		}
-		if (this.destroyed || !localDoc) return;
+		if (this.destroyed || this.document.destroyed || !localDoc) return;
 
 		this._ytext = localDoc.getText("contents");
 		this.setupDocumentObserver();
 
-		// Perform initial render using localDoc content
-		this.runWithRelaySaving(() => {
-			// @ts-ignore
-			this.view.previewMode.renderer.set(this.document.localText);
-		});
+		const hsm = this.document.hsm;
+		let ready = this.canRender();
+		if (hsm) this.unsubscribes.push(hsm.onStateChange((from, to) => {
+			const nextReady = this.canRender();
+			const becameReady = nextReady && !ready;
+			ready = nextReady;
+			const modeChanged = from.startsWith("active.reading") !== to.startsWith("active.reading");
+			if (!nextReady || (!becameReady && !modeChanged) || this.renderQueued) return;
+			// Cancellation can restore deleted structs without a text event.
+			// Refresh when the live document becomes ready, after editor updates.
+			this.renderQueued = true;
+			queueMicrotask(() => {
+				this.renderQueued = false;
+				this.renderAll();
+			});
+		}));
 		this.renderAll();
 
-		this.document.connect();
+		void this.document.connect();
 		this.debug("initialized");
 	}
 
@@ -109,22 +143,25 @@ export class ViewHookPlugin extends HasLogging {
 	 * Install hooks into Obsidian's internal methods for UI-specific edit pathways
 	 */
 	private installMarkdownHooks(view: MarkdownView): void {
-		// eslint-disable-next-line @typescript-eslint/no-this-alias
+		// eslint-disable-next-line @typescript-eslint/no-this-alias -- Renderer hooks need the plugin instance when Obsidian supplies another receiver.
 		const that = this;
 
 		// Hook 1: Track metadata saves.
 		this.unsubscribes.push(
 			getPatcher().patch(view, {
 				// @ts-ignore
-				saveFrontmatter(old: any) {
-					return function (data: any) {
+				saveFrontmatter(old: (...args: unknown[]) => unknown) {
+					return function (this: unknown, data: unknown) {
+						if (that.readOnly) {
+							that.restorePreview();
+							return;
+						}
 						that.debug("saveFrontmatter hook triggered");
 						that.document.hsm?.send({
 							type: 'OBSIDIAN_SAVE_FRONTMATTER',
 							path: that.document.path,
 						});
 						that.saving = true;
-						// @ts-ignore
 						const result = old.call(this, data);
 						that.saving = false;
 						return result;
@@ -137,12 +174,10 @@ export class ViewHookPlugin extends HasLogging {
 		this.unsubscribes.push(
 			getPatcher().patch(view, {
 				// @ts-ignore
-				save(old: any) {
-					return function (this: any, ...args: any[]) {
-						// @ts-ignore
+				save(old: (...args: unknown[]) => unknown) {
+					return function (this: unknown, ...args: unknown[]) {
 						const result = old.apply(this, args);
 						try {
-							// @ts-ignore
 							const viewMode = that.view.getMode?.() ?? "unknown";
 							if (viewMode === "preview" && that.saving) {
 								that.debug("Syncing metadata changes through HSM during save");
@@ -151,8 +186,10 @@ export class ViewHookPlugin extends HasLogging {
 									path: that.document.path,
 									mode: viewMode,
 								});
-								// @ts-ignore
-								that.syncViewTextToHsm(that.view.text, "preview.save");
+								that.syncViewTextToHsm(
+									(that.view as MarkdownView & { text?: string }).text ?? "",
+									"preview.save",
+								);
 							}
 						} catch (e) {
 							that.error("Error syncing during save:", e);
@@ -165,18 +202,25 @@ export class ViewHookPlugin extends HasLogging {
 
 		// Hook 3: Preview mode direct edits.
 		this.unsubscribes.push(
-			getPatcher().patch(view.previewMode as any, {
-				edit(old: any) {
-					return function (data: string) {
+			getPatcher().patch(view.previewMode as unknown as Record<string, unknown>, {
+				edit(old: (...args: unknown[]) => unknown) {
+					return function (this: unknown, data: string) {
+						if (that.readOnly) {
+							that.restorePreview();
+							return;
+						}
 						that.debug("Preview edit hook triggered");
 						//@ts-ignore
 						if (that.view.getMode?.() === "preview") {
-							//@ts-ignore
-							if (that.view.editor) {
+							const editor = (
+								that.view as MarkdownView & {
+									editor?: { cm?: EditorView };
+								}
+							).editor;
+							if (editor?.cm) {
 								// If CodeMirror editor is available, dispatch changes there
 								const changes = that.incrementalBufferChange(data);
-								// @ts-ignore
-								that.view.editor.cm.dispatch({
+								editor.cm.dispatch({
 									changes,
 								});
 								that.debug("Dispatched preview edit to CodeMirror");
@@ -188,7 +232,6 @@ export class ViewHookPlugin extends HasLogging {
 							return;
 						}
 
-						// @ts-ignore
 						return old.call(this, data);
 					};
 				},
@@ -202,7 +245,8 @@ export class ViewHookPlugin extends HasLogging {
 	private setupDocumentObserver(): void {
 		if (!this._ytext) return;
 
-		this.observer = async (event: YTextEvent, tr: Transaction) => {
+		this.observer = (event: YTextEvent, tr: Transaction) => {
+			void (async () => {
 			if (!this.active()) {
 				this.debug("Received yjs event against a non-active view");
 				return;
@@ -213,6 +257,7 @@ export class ViewHookPlugin extends HasLogging {
 			}
 
 			this.renderAll();
+			})();
 		};
 
 		this._ytext.observe(this.observer);
@@ -225,13 +270,16 @@ export class ViewHookPlugin extends HasLogging {
 		return !this.destroyed && !!this.view;
 	}
 
-	/**
-	 * Update all UI renderers when document changes
-	 */
+	/** A pending stash still contains unpublished operations in the local document. */
+	private canRender(): boolean {
+		if (this.destroyed || this.document.destroyed || !this.document.localDoc) return false;
+		const hsm = this.document.hsm;
+		return !hsm?.isReadMode() || !hsm.hasFork() || hsm.hasRetainedStash();
+	}
+
 	private renderAll(): void {
-		const viewMode =
-			// @ts-ignore
-			this.view.getMode?.() || this.view.getViewType?.() || "unknown";
+		if (!this.canRender() || sessionOf(this.view)) return;
+		const viewMode = this.view.getMode?.() || this.view.getViewType?.() || "unknown";
 		this.runWithRelaySaving(() => {
 			this.renderers.forEach((renderer) => {
 				try {
@@ -246,59 +294,11 @@ export class ViewHookPlugin extends HasLogging {
 	 * Calculate incremental buffer changes using diff-match-patch
 	 */
 	private incrementalBufferChange(newBuffer: string): ChangeSpec[] {
-		// @ts-ignore
-		const currentBuffer = this.view.editor.cm.state.doc.toString();
-		const dmp = new diff_match_patch();
-		const diffs = dmp.diff_main(currentBuffer, newBuffer);
-		dmp.diff_cleanupSemantic(diffs);
-
-		const changes: ChangeSpec[] = [];
-		let pos = 0;
-
-		for (const [type, text] of diffs) {
-			switch (type) {
-				case 0: // EQUAL
-					pos += text.length;
-					break;
-				case 1: // INSERT
-					changes.push({
-						from: pos,
-						to: pos,
-						insert: text,
-					});
-					break;
-				case -1: // DELETE
-					changes.push({
-						from: pos,
-						to: pos + text.length,
-						insert: "",
-					});
-					pos += text.length;
-					break;
-			}
-		}
-
-		// Merge adjacent delete+insert pairs into single replacements.
-		// CM6 silently drops split delete/insert at the same boundary.
-		const merged: ChangeSpec[] = [];
-		let i = 0;
-		while (i < changes.length) {
-			const current = changes[i] as { from: number; to: number; insert: string };
-			const next = changes[i + 1] as { from: number; to: number; insert: string } | undefined;
-			if (
-				next &&
-				current.insert === "" &&
-				next.from === current.to &&
-				next.to === next.from
-			) {
-				merged.push({ from: current.from, to: current.to, insert: next.insert });
-				i += 2;
-			} else {
-				merged.push(current);
-				i++;
-			}
-		}
-		return merged;
+		const currentBuffer =
+			(
+				this.view as MarkdownView & { editor?: { cm?: EditorView } }
+			).editor?.cm?.state.doc.toString() ?? "";
+		return diffTextChanges(currentBuffer, newBuffer);
 	}
 
 	/**
@@ -306,6 +306,8 @@ export class ViewHookPlugin extends HasLogging {
 	 */
 	destroy(): void {
 		this.destroyed = true;
+		if (this.previewRestore !== undefined) this.view.containerEl.ownerDocument.defaultView?.clearTimeout(this.previewRestore);
+		this.previewRestore = undefined;
 		this.debug("destroyed");
 
 		// Clean up document observer
@@ -322,8 +324,8 @@ export class ViewHookPlugin extends HasLogging {
 		this.renderers.length = 0;
 
 		// Clear references
-		this._ytext = null as any;
-		this.view = null as any;
-		this.document = null as any;
+		this._ytext = null;
+		this.view = null as unknown as typeof this.view;
+		this.document = null as unknown as typeof this.document;
 	}
 }

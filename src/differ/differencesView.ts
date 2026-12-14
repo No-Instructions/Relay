@@ -24,12 +24,14 @@
 
 import { structuredPatch, diffWords } from "diff";
 import {
+	setIcon,
 	Workspace,
 	ItemView,
 	TFile,
 	TAbstractFile,
 	parseLinktext,
 	type ViewStateResult,
+	View,
 	WorkspaceLeaf,
 } from "obsidian";
 import { diffMatchPatch } from "src/y-diffMatchPatch";
@@ -59,6 +61,10 @@ interface DiffLinkRange {
 	resolvedPath?: string;
 }
 
+type RevealLeafWorkspace = {
+	revealLeaf?: (leaf: WorkspaceLeaf) => Promise<void>;
+};
+
 export interface ViewState {
 	file1: TFile;
 	file2: TFile;
@@ -80,7 +86,7 @@ export async function openDiffView(
 ): Promise<void> {
 	// Capture the currently active leaf to return to it later
 	if (!state.originalLeaf) {
-		state.originalLeaf = workspace.activeLeaf || undefined;
+		state.originalLeaf = workspace.getActiveViewOfType(View)?.leaf;
 	}
 
 	// Closes all leafs (views) of the type VIEW_TYPE_DIFFERENCES
@@ -88,12 +94,17 @@ export async function openDiffView(
 
 	// Opens a new leaf (view) of the type VIEW_TYPE_DIFFERENCES
 	const leaf = workspace.getLeaf(true);
-	leaf.setViewState({
+	void leaf.setViewState({
 		type: VIEW_TYPE_DIFFERENCES,
 		active: true,
 		state,
 	});
-	workspace.revealLeaf(leaf);
+	const revealLeaf = (workspace as unknown as RevealLeafWorkspace).revealLeaf;
+	if (typeof revealLeaf === "function") {
+		void revealLeaf.call(workspace, leaf);
+	} else {
+		workspace.setActiveLeaf(leaf, { focus: true });
+	}
 }
 
 export class DifferencesView extends ItemView {
@@ -140,7 +151,7 @@ export class DifferencesView extends ItemView {
 		state: ViewState,
 		result: ViewStateResult,
 	): Promise<void> {
-		super.setState(state, result);
+		void super.setState(state, result);
 		this.state = state;
 		this.installSourceGuards();
 
@@ -148,7 +159,7 @@ export class DifferencesView extends ItemView {
 		this.build();
 	}
 
-	async onunload(): Promise<void> {
+	onunload(): void {
 		if (!this.resolved) {
 			this.state?.onCancel?.();
 		}
@@ -389,7 +400,6 @@ export class DifferencesView extends ItemView {
 		);
 		while (lineCount1 <= maxLineCount || lineCount2 <= maxLineCount) {
 			const difference = this.fileDifferences?.differences.find(
-				// eslint-disable-next-line no-loop-func
 				(d) => d.file1Start === lineCount1 && d.file2Start === lineCount2,
 			);
 
@@ -527,7 +537,7 @@ export class DifferencesView extends ItemView {
 	}
 
 	private buildDecoratedLine(runs: DiffTextRun[]): HTMLDivElement {
-		const fragment = this.contentEl.ownerDocument.createElement("div");
+		const fragment = createDiv();
 		const text = runs.map((run) => run.text).join("");
 		if (text.length === 0) {
 			fragment.textContent = preventEmptyString(text);
@@ -559,7 +569,7 @@ export class DifferencesView extends ItemView {
 			const link = linkRanges.find(
 				(range) => from >= range.from && to <= range.to,
 			);
-			const span = this.contentEl.ownerDocument.createElement("span");
+			const span = fragment.createSpan();
 			span.textContent = segment;
 			if (run?.className) {
 				span.classList.add(run.className);
@@ -567,7 +577,6 @@ export class DifferencesView extends ItemView {
 			if (link) {
 				this.decorateLinkSpan(span, link);
 			}
-			fragment.appendChild(span);
 			if (link && to === link.to && !link.resolved) {
 				fragment.appendChild(this.createBrokenLinkIcon(link));
 			}
@@ -603,11 +612,10 @@ export class DifferencesView extends ItemView {
 	}
 
 	private createBrokenLinkIcon(link: DiffLinkRange): HTMLSpanElement {
-		const span = this.contentEl.ownerDocument.createElement("span");
+		const span = createSpan();
 		span.classList.add("invalid-link", "file-diff__link-warning");
 		span.title = `Link target not found: ${link.target}`;
-		span.innerHTML =
-			'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-file-warning"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>';
+		setIcon(span, "file-warning");
 		return span;
 	}
 

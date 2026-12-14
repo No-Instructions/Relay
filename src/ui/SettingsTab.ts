@@ -1,44 +1,56 @@
 "use strict";
 
-import { App, PluginSettingTab } from "obsidian";
+import { App, PluginSettingTab, type SettingDefinitionItem } from "obsidian";
 import Live from "src/main";
 import PluginSettings from "src/components/PluginSettings.svelte";
+import { mountComponent, type MountedComponent } from "src/ui/svelteHost.svelte";
 
 export class LiveSettingsTab extends PluginSettingTab {
 	plugin: Live;
-	component?: PluginSettings;
+	component?: MountedComponent;
 	targetEl!: HTMLElement;
 	constructor(app: App, plugin: Live) {
 		super(app, plugin);
 		this.plugin = plugin;
 	}
+	/**
+	 * The tab is a Svelte application with account, relay, and folder
+	 * management views, none of which are expressible as declarative
+	 * setting definitions.
+	 */
+	getSettingDefinitions(): SettingDefinitionItem[] {
+		return [];
+	}
+
 	display(): void {
 		const { containerEl } = this;
 		this.targetEl = containerEl.parentElement as HTMLElement;
 		this.targetEl.empty();
-		this.plugin.relayManager.update();
-		this.component = new PluginSettings({
+		void this.plugin.relayManager.update();
+		this.component = mountComponent(PluginSettings, {
 			target: this.targetEl,
 			props: {
 				plugin: this.plugin,
 				close: () => {
-					// eslint-disable-next-line @typescript-eslint/no-explicit-any
-					(this as any).setting.close();
+					(
+						this as Partial<{
+							setting: { close(): void };
+						}>
+					).setting!.close();
 				},
 			},
 		});
 	}
 
 	navigateTo(path: string) {
-		this.component?.$set({
+		this.component?.set({
 			path: path,
 		});
 	}
 
 	hide(): void {
 		try {
-			this.component?.$destroy();
-			// eslint-disable-next-line @typescript-eslint/no-explicit-any
+			this.component?.destroy();
 			//(this as any).setting.close();
 		} catch (e) {
 			console.warn(e);
@@ -47,6 +59,6 @@ export class LiveSettingsTab extends PluginSettingTab {
 
 	destroy() {
 		this.hide();
-		this.plugin = null as any;
+		this.plugin = null as unknown as typeof this.plugin;
 	}
 }
