@@ -1,12 +1,14 @@
 # Relay 🛰️
 
+[relay.md](https://relay.md/)
+
 True **multiplayer mode** for Obsidian. 💃🕺
 
 -   **Collaborate in real time** with live cursors.
 -   **Edit offline** and sync seamlessly when you're back on.
 -   **Share folders** and manage access to updates.
 
-![Relay Product Demo](https://f.system3.md/cdn-cgi/image/format=auto/demo.gif)
+[![Relay Product Demo](assets/relay-think-together.gif)](https://relay.md/videos/relay-think-together.mp4)
 
 Relay is a collaborative editing plugin for Obsidian by [System 3](https://system3.md/). It uses CRDTs to enable snappy, local-first, real-time and asynchronous collaboration.
 
@@ -19,6 +21,10 @@ In a nutshell, Relay:
 1. **Tracks updates to designated folders**. The plugin uses conflict-free replicated data types (CRDTs) to track updates to folders that you designate within your vault.
 2. **Relays updates.** It sends those updates up to Relay servers 🛰️, which then echo the updates out to all collaborators on the relay.
 3. **Integrates updates.** Your collaborator receives the updates and integrates them seamlessly as they come in.
+
+### The [interoperable.md](https://interoperable.md/) pledge
+
+Your notes stay on disk as standard Markdown files. Relay uses an advanced merge algorithm to sync edits in both directions. Changes from collaborators appear in your local files, and edits made on disk by other editors, scripts, or AI agents sync back to your team.
 
 ### What's a CRDT?
 
@@ -86,6 +92,19 @@ If you're the owner of a relay, you can destroy the copy on the server.
 
 If you're a member but not the owner, you can leave the relay (destroy your connection to the server), and you can destroy the local data.
 
+### Review notes together with Relay Comments
+
+[Relay Comments](https://relay.md/comments) lets your team comment on passages, suggest edits, and accept or reject changes directly in Obsidian. Feedback stays in the Markdown file as plain text and syncs in real time with Relay.
+
+Relay Comments also provides an [interface for AI agents](https://docs.relay.md/comments/use-relay-comments-with-agents/). Agents can reply in threads and suggest edits for review through the Obsidian CLI or by writing CriticMarkup directly in the Markdown file.
+
+### Real-time collaboration with AI agents
+
+With Relay MCP, AI agents can collaborate on shared Obsidian notes in real time, including on the go from a mobile client. Each shared folder supports read-only or edit access.
+
+- **MCP server** — `https://mcp.relay.md/mcp` · [Relay MCP documentation](https://docs.relay.md/mcp/)
+- **Claude.ai** — [Relay.md connector](https://claude.ai/plugins/id/plugin_01NpxobnmjWPjyA9Wf24uK6p) · [Setup guide](https://docs.relay.md/mcp/connect-claude/)
+
 ## FAQ
 
 Asked more or less frequently.
@@ -109,39 +128,26 @@ Attachment storage:
 -   Other files (must be enabled in settings)
 
 
-You need to have available Attachment storage in order to sync bases/images/audio/video/PDFs/etc.
-
-
 ### How much does Relay cost?
 
 #### Free ($0)
 - Up to 3 users
-- 2 devices per user
-- Unlimited markdown and canvas files
-- No cloud storage (0 MB)
-- Cloud deployment (.md only)
-- Self-hosted Relay Server
+- 1 GB cloud storage included
 - BYO storage (unmetered, self-host only)
 - Community support
 
 #### Hobby ($5 per month total)
 - Up to 6 users
-- 3 devices per user
-- Unlimited markdown and canvas files
 - 10 GB cloud storage included
-- Self-hosted Relay Server
 - BYO storage (unmetered, self-host only)
 - Community support
 
-#### Starter ($6 per user per month)
+#### Business Starter ($6 per user per month)
 - Up to 50 users
-- 6 devices per user
-- Unlimited markdown and canvas files
 - 20 GB + 5 GB/user cloud storage included
-- Self-hosted Relay Server
 - BYO storage (unmetered)
 - Role-based access control
-- Single sign-on
+- Custom identity provider integration
 - Private Discord / Slack channel
 - Email support
 
@@ -161,16 +167,22 @@ We use a **Conflict-Free Replicable Data Types** (CRDTs) provided by the excelle
 
 The Obsidian plugin code is MIT licensed (this repo).
 
-The [Relay Server](https://github.com/No-Instructions/y-sweet) is a fork of y-sweet and is MIT licensed. 
+The [Relay Server](https://github.com/No-Instructions/relay-server) is a fork of y-sweet and is MIT licensed.
 
 Our login, permissions, and billing server code is proprietary.
 
 
-### Can I self-host?
+### We don't want your data
 
-You can self-host your Relay Server on any tier (we don't charge for privacy).
+Relay’s hybrid model lets your team **collaborate in real time without sending your notes or attachments through our servers**.
 
-If you self-host your Relay Server on a private network then your users will still perform login and permissions checks through our control plane, but they will connect directly to your server. Your content will be completely private and inaccessible by us.
+You host the [open-source Relay Server](https://github.com/No-Instructions/relay-server) on your private network\*. Your team’s devices sync directly with it. We handle sign-in and permissions and can see [limited metadata](https://docs.relay.md/how-relay-works/what-relay-can-see/), such as shared folder display names. We can’t reach your server or read your files.
+
+**Self-hosting is free on every plan.** Relay doesn’t meter your own storage.
+
+[Hosted Relay MCP](https://docs.relay.md/guides/choose-how-to-host-relay/) works only with Relay Cloud. We plan to open source Relay MCP soon so you can run it on your private network and give AI agents access to your notes without giving us access.
+
+\* Keep your Relay Server accessible only within your private network or VPN. If the server is reachable from the public Internet, the [Relay control plane](https://github.com/No-Instructions/relay-server-template#security-architecture) could issue an access token and use it to read your documents.
 
 For instructions on hosting your Relay Server on fly.io, see [Relay Server Template](https://github.com/No-Instructions/relay-server-template).
 
