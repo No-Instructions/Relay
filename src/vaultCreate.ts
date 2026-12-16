@@ -21,6 +21,9 @@ export function handleVaultCreate(
 	// A file with no membership record only gets its marker from a repaint.
 	host.folderNavDecorations.fileCreated(folder);
 
+	// Paths under a .relayignore marker stay on this device.
+	if (folder.isIgnoredVaultPath(tfile.path)) return;
+
 	// A new file's registration is debounced so an atomic-write temp file
 	// can vanish first.
 	if (folder.notifyVaultCreateLegacy(tfile)) {

@@ -9,6 +9,7 @@ export interface NotSyncedPillState {
 /** Shared decision for the file explorer and the open-file banner. */
 export function notSyncedPillState(sharedFolder: SharedFolder, file: TFile): NotSyncedPillState | null {
 	if (!sharedFolder.checkPath(file.path)) return null;
+	if (sharedFolder.isIgnoredVaultPath(file.path)) return null;
 	if (sharedFolder.isStorageBlockedTFile(file)) {
 		return { label: "Attachment storage is required to sync this file", reason: "storage-required" };
 	}

@@ -42,6 +42,17 @@ import {
 import type { NamespacedSettings } from "./SettingsStorage";
 import { RelayInstances, metrics } from "./debug";
 import { LocalStorage } from "./LocalStorage";
+import {
+	collectIgnoredRemoteEntries,
+	findIgnoredRootForVirtualPath,
+	isIgnoredVirtualPath,
+	type IgnoredRemoteEntry,
+} from "./ignoredFolderPolicy";
+import {
+	RELAY_IGNORE_FILE_NAME,
+	markerOwnerPath,
+	normalizeVirtualPath,
+} from "./privateFolderIgnore";
 import type { MergeHSM } from "./merge-hsm/MergeHSM";
 import { SyncFolder, isSyncFolder } from "./SyncFolder";
 import { isDocument } from "./Document";
@@ -344,6 +355,7 @@ export class SharedFolder extends HasProvider {
 	/** Vault rename echoes produced while restoring a Reader-rejected move. */
 	private readerRestoreRenameEchoes: Set<string> = new Set();
 	private enabledSyncTypes: Set<SyncType> = new Set();
+	private ignoredFolderRoots: Set<string> = new Set();
 
 	private _persistence: IndexeddbPersistence;
 	proxy: SharedFolder;
@@ -470,6 +482,7 @@ export class SharedFolder extends HasProvider {
 		this.setLoggers(`[SharedFile](${this.path})`);
 		this.fileManager = fileManager;
 		this.vault = vault;
+		void this.refreshIgnoredMarkers().then(() => this.fset.update());
 		this.files = new Map();
 		this.fset = new Files();
 		this.pendingUpload = new LocalStorage<string>(
@@ -1556,7 +1569,7 @@ export class SharedFolder extends HasProvider {
 		return this.getStartupDiskMetadata(tfile);
 	}
 
-	private addLocalDocs(types?: SyncType[]): void {
+	addLocalDocs(types?: SyncType[]): void {
 		// Reconciliation is not a second source of create intent. A vault create
 		// that is still settling must be decided by its timer (or canceled by a
 		// rename/delete), rather than registered early by a scan.
@@ -1570,7 +1583,7 @@ export class SharedFolder extends HasProvider {
 		if (types) {
 			syncTFiles = syncTFiles.filter((tfile) => {
 				if (tfile instanceof TFolder) return false;
-				const vpath = this.getVirtualPath(tfile.path);
+				const vpath = this.getSyncVirtualPath(tfile.path);
 				const fileType =
 					this.syncStore.typeRegistry.getTypeForPath(vpath);
 				return types.includes(fileType);
@@ -1581,7 +1594,7 @@ export class SharedFolder extends HasProvider {
 			this.placeHold(syncTFiles);
 		}
 		syncTFiles.forEach((tfile) => {
-			const vpath = this.getVirtualPath(tfile.path);
+			const vpath = this.getSyncVirtualPath(tfile.path);
 			const guid = this.syncStore.get(vpath);
 			const existing = guid ? this.files.get(guid) : undefined;
 			if (existing) {
@@ -1641,22 +1654,26 @@ export class SharedFolder extends HasProvider {
 	}
 
 	public isSyncableTFile(tfile: TAbstractFile): boolean {
-		const inFolder =
-			this.checkPath(tfile.path) && this.ownsVaultPath(tfile.path);
+		if (
+			!this.checkPath(tfile.path) ||
+			!this.ownsVaultPath(tfile.path)
+		) {
+			return false;
+		}
+
 		const vpath = this.getVirtualPath(tfile.path);
 		const isSupportedFileType = this.syncStore.canSync(vpath);
 
 		// For folders, we only need to check if the sync store supports them
 		// Extension preferences don't apply to folders
 		if (tfile instanceof TFolder) {
-			return inFolder && isSupportedFileType;
+			return isSupportedFileType;
 		}
 
 		const isExtensionEnabled =
 			this.syncSettingsManager.isExtensionEnabled(vpath);
 
 		return (
-			inFolder &&
 			isSupportedFileType &&
 			isExtensionEnabled &&
 			!this.isStorageBlockedTFile(tfile)
@@ -1665,7 +1682,9 @@ export class SharedFolder extends HasProvider {
 
 	public isStorageBlockedTFile(tfile: TAbstractFile): boolean {
 		if (!(tfile instanceof TFile)) return false;
-		if (!this.checkPath(tfile.path)) return false;
+		if (!this.checkPath(tfile.path) || this.isIgnoredVaultPath(tfile.path)) {
+			return false;
+		}
 		return this.isStorageBlockedVPath(this.getVirtualPath(tfile.path));
 	}
 
@@ -3623,7 +3642,9 @@ export class SharedFolder extends HasProvider {
 			// If the file is in the shared folder and not in the map, move it to the Trash
 			const isSyncableFile = this.isSyncableTFile(file);
 			const fileInFolder = this.checkPath(file.path);
-			const vpath = this.getVirtualPath(file.path);
+			if (!fileInFolder) return;
+
+			const vpath = this.getSyncVirtualPath(file.path);
 			const fileInMap = remotePaths.has(vpath);
 			// Only a removal witnessed in membership is adopted, and a nonempty
 			// directory is never trashed, since it may hold local-only children.
@@ -3744,6 +3765,7 @@ export class SharedFolder extends HasProvider {
 	private getDesiredRemotePaths(): Set<string> {
 		const paths = new Set<string>();
 		this.syncStore.forEachWithPending((_meta, path) => {
+			if (this.isIgnoredVirtualPath(path)) return;
 			paths.add(path);
 		});
 		return expandDesiredRemotePaths(paths);
@@ -3986,6 +4008,7 @@ export class SharedFolder extends HasProvider {
 		if (this.consumeReaderRestoreRenameEcho(file, oldPath)) return;
 		this.retryHeldMaterializations();
 		const oldVPath = this.getOwnedVirtualPath(oldPath) ?? "";
+		this.moveIgnoredRoots(oldPath, file.path);
 		const newVPath = this.getOwnedVirtualPath(file.path) ?? "";
 		if (oldVPath) this.cancelPendingCreate(oldVPath);
 		if (newVPath) this.cancelPendingCreate(newVPath);
@@ -4659,11 +4682,15 @@ export class SharedFolder extends HasProvider {
 		return join(this.path, path);
 	}
 
+	// A path under a .relayignore marker stays on this device, so this folder
+	// treats it like a path a nested registration owns.
 	private ownsVaultPath(path: string): boolean {
+		if (this.isIgnoredVaultPath(path)) return false;
 		return this.ownsPath?.(path) ?? true;
 	}
 
 	private ownsVirtualPath(path: string): boolean {
+		if (this.isIgnoredVirtualPath(path)) return false;
 		if (!this.ownsPath) return true;
 		return this.ownsPath(this.getPath(path));
 	}
@@ -4731,6 +4758,136 @@ export class SharedFolder extends HasProvider {
 	/** The object the vault index holds at a virtual path. */
 	getAbstractFile(vpath: string): TAbstractFile | null {
 		return this.vault.getAbstractFileByPath(normalizePath(this.getPath(vpath)));
+	}
+
+	private getPolicyVirtualPath(path: string): string {
+		if (path === this.path) return "";
+		if (!this.checkPath(path)) return normalizeVirtualPath(path);
+		return normalizeVirtualPath(path.slice(this.path.length + sep.length));
+	}
+
+	async refreshIgnoredMarkers(): Promise<void> {
+		const roots = new Set<string>();
+		const scan = async (folderPath: string): Promise<void> => {
+			const markerPath = this.getRelayIgnoreMarkerPath(folderPath);
+			if (await this.vault.adapter.exists(markerPath)) {
+				roots.add(markerOwnerPath(this.getPolicyVirtualPath(markerPath)));
+			}
+			const listed = await this.vault.adapter.list(folderPath);
+			await Promise.all(
+				listed.folders.map((childPath) => scan(normalizePath(childPath))),
+			);
+		};
+		try {
+			await scan(this.path);
+		} catch (error) {
+			this.warn("Failed to refresh .relayignore markers", error);
+		}
+		this.ignoredFolderRoots = roots;
+	}
+
+	isIgnoredVirtualPath(vpath: string): boolean {
+		return isIgnoredVirtualPath(vpath, this.ignoredFolderRoots);
+	}
+
+	isIgnoredVaultPath(path: string): boolean {
+		if (!this.checkPath(path)) return false;
+		return this.isIgnoredVirtualPath(path.slice(this.path.length + sep.length));
+	}
+
+	getIgnoredRootForVaultPath(path: string): string | null {
+		if (path !== this.path && !this.checkPath(path)) return null;
+		const root = findIgnoredRootForVirtualPath(
+			this.getPolicyVirtualPath(path),
+			this.ignoredFolderRoots,
+		);
+		if (root === null) return null;
+		return root ? normalizePath(join(this.path, root)) : this.path;
+	}
+
+	/**
+	 * Carry .relayignore roots along with a renamed folder, and drop them when
+	 * it leaves this shared folder. Renames classify the old path before this
+	 * runs and the new path after it.
+	 */
+	private moveIgnoredRoots(oldPath: string, newPath: string): void {
+		if (!this.checkPath(oldPath)) return;
+		const oldRoot = this.getPolicyVirtualPath(oldPath);
+		const newRoot = this.checkPath(newPath)
+			? this.getPolicyVirtualPath(newPath)
+			: null;
+		const roots = new Set<string>();
+		for (const root of this.ignoredFolderRoots) {
+			if (root !== oldRoot && !root.startsWith(oldRoot + "/")) {
+				roots.add(root);
+			} else if (newRoot !== null) {
+				roots.add(newRoot + root.slice(oldRoot.length));
+			}
+		}
+		this.ignoredFolderRoots = roots;
+	}
+
+	isDirectlyIgnoredVaultFolder(path: string): boolean {
+		return this.getIgnoredRootForVaultPath(path) === path;
+	}
+
+	getRelayIgnoreMarkerPath(folderPath: string): string {
+		return normalizePath(join(folderPath, RELAY_IGNORE_FILE_NAME));
+	}
+
+	async addRelayIgnoreMarker(folderPath: string): Promise<void> {
+		const markerPath = this.getRelayIgnoreMarkerPath(folderPath);
+		if (!(await this.vault.adapter.exists(markerPath))) {
+			await this.vault.adapter.write(
+				markerPath,
+				"# Relay ignore\n\nFiles in this folder are not synced by Relay.\n",
+			);
+		}
+		await this.refreshIgnoredMarkers();
+		this.releaseUnownedFiles();
+		await this.syncFileTree();
+		this.fset.update();
+	}
+
+	async removeRelayIgnoreMarker(folderPath: string): Promise<void> {
+		const markerPath = this.getRelayIgnoreMarkerPath(folderPath);
+		if (await this.vault.adapter.exists(markerPath)) {
+			await this.vault.adapter.remove(markerPath);
+		}
+		await this.refreshIgnoredMarkers();
+		this.addLocalDocs();
+		await this.syncFileTree();
+		this.fset.update();
+	}
+
+	getSyncVirtualPath(path: string): string {
+		const vpath = this.getVirtualPath(path);
+		if (this.isIgnoredVirtualPath(vpath)) {
+			throw new Error("Path is ignored by local sync rules: " + path);
+		}
+		return vpath;
+	}
+
+	getIgnoredRemoteEntries(vaultRootPath?: string): IgnoredRemoteEntry[] {
+		const entries: [string, Meta][] = [];
+		this.syncStore.forEach((meta, path) => {
+			entries.push([path, meta]);
+		});
+		const ignoredRoots = vaultRootPath
+			? new Set([this.getPolicyVirtualPath(vaultRootPath)])
+			: this.ignoredFolderRoots;
+		return collectIgnoredRemoteEntries(entries, ignoredRoots);
+	}
+
+	cleanupIgnoredRemoteEntries(entries = this.getIgnoredRemoteEntries()): number {
+		if (entries.length === 0) return 0;
+		for (const entry of entries) {
+			this.backgroundSync.cancelDocumentWork(entry.guid);
+		}
+		this.deleteFiles(entries.map((entry) => entry.path));
+		this.syncStore.commit();
+		this.fset.update();
+		return entries.length;
 	}
 
 	getTFile(file: IFile): TFile | null {
@@ -5000,6 +5157,7 @@ export class SharedFolder extends HasProvider {
 	}
 
 	private resolveFile(tfile: TAbstractFile): IFile | null {
+		if (this.isIgnoredVaultPath(tfile.path)) return null;
 		const vpath = this.getVirtualPath(tfile.path);
 
 		// Identity first: Obsidian keeps one TAbstractFile instance per file
@@ -5085,7 +5243,7 @@ export class SharedFolder extends HasProvider {
 		const mayMint = this.folderMachine.mayMint;
 		this.folderDoc.transact(() => {
 			newFiles.forEach((file) => {
-				const vpath = this.getVirtualPath(file.path);
+				const vpath = this.getSyncVirtualPath(file.path);
 				if (this.isPendingDelete(vpath)) {
 					this.log("skipping place hold for pending delete", vpath);
 					return;
@@ -6115,17 +6273,18 @@ export class SharedFolder extends HasProvider {
 		const newPath = tfile.path;
 		let newVPath = "";
 		let oldVPath = "";
-		const ownedNewVPath = this.getOwnedVirtualPath(newPath);
-		if (ownedNewVPath !== null) {
-			newVPath = ownedNewVPath;
-		} else {
-			this.log("Moving out of shared folder");
-		}
 		const ownedOldVPath = this.getOwnedVirtualPath(oldPath);
 		if (ownedOldVPath !== null) {
 			oldVPath = ownedOldVPath;
 		} else {
 			this.log("Moving in from outside of shared folder");
+		}
+		this.moveIgnoredRoots(oldPath, newPath);
+		const ownedNewVPath = this.getOwnedVirtualPath(newPath);
+		if (ownedNewVPath !== null) {
+			newVPath = ownedNewVPath;
+		} else {
+			this.log("Moving out of shared folder");
 		}
 
 		if (!newVPath && !oldVPath) {

@@ -1711,9 +1711,12 @@ const REALTIME_COLLECTIONS = [
 	},
 	{ name: "relay_invitations", expand: ["relay"] },
 	{ name: "providers", expand: [] },
-	{ name: "relay_roles", expand: ["user", "relay"] },
+	{ name: "relay_roles", expand: ["user", "relay", "role"] },
 	{ name: "shared_folders", expand: ["relay", "creator"] },
-	{ name: "shared_folder_roles", expand: ["user", "shared_folder"] },
+	{
+		name: "shared_folder_roles",
+		expand: ["user", "shared_folder", "role"],
+	},
 	{ name: "subscriptions", expand: ["user", "relay"] },
 ];
 
@@ -1735,6 +1738,7 @@ export class RelayManager extends HasLogging {
 	_offLoginManager: Unsubscriber;
 	_offFeatureFlags: Unsubscriber;
 	private _isSubscribed = false;
+	private remoteAccessRefreshTimer: number | null = null;
 	private _subscribing?: Promise<boolean>;
 	private _subscriptionGeneration = 0;
 	private _subscriptionRetry?: number;
@@ -1941,6 +1945,7 @@ export class RelayManager extends HasLogging {
 	}
 
 	logout() {
+		this.clearRemoteAccessRefreshTimer();
 		this.invalidateRegistration();
 		this.store?.clear();
 		this.user = undefined;
@@ -2049,7 +2054,37 @@ export class RelayManager extends HasLogging {
 		} else {
 			this.store?.ingest(e.record, { kind: "push" });
 		}
+		this.queueRemoteAccessRefresh(collectionName);
 	};
+
+	private queueRemoteAccessRefresh(collectionName: string): void {
+		if (
+			collectionName !== "relay_roles" &&
+			collectionName !== "shared_folder_roles" &&
+			collectionName !== "shared_folders" &&
+			collectionName !== "relays"
+		) {
+			return;
+		}
+		if (this.remoteAccessRefreshTimer !== null) {
+			return;
+		}
+		this.remoteAccessRefreshTimer = window.setTimeout(() => {
+			this.remoteAccessRefreshTimer = null;
+			if (this.destroyed) return;
+			this.update().catch((error) => {
+				this.warn("failed to refresh remote access state", error);
+			});
+		}, 250);
+	}
+
+	private clearRemoteAccessRefreshTimer(): void {
+		if (this.remoteAccessRefreshTimer === null) {
+			return;
+		}
+		window.clearTimeout(this.remoteAccessRefreshTimer);
+		this.remoteAccessRefreshTimer = null;
+	}
 
 	private registrationIsCurrent(
 		pb: PocketBase,
@@ -2225,6 +2260,7 @@ export class RelayManager extends HasLogging {
 	 */
 	offline(): void {
 		if (!this.pb) return;
+		this.clearRemoteAccessRefreshTimer();
 		this.invalidateRegistration();
 		void this.pb.realtime.unsubscribe();
 	}
@@ -2892,6 +2928,7 @@ export class RelayManager extends HasLogging {
 
 	destroy(): void {
 		this.destroyed = true;
+		this.clearRemoteAccessRefreshTimer();
 		this.invalidateRegistration();
 		this._offLoginManager?.();
 		this._offLoginManager = null as unknown as typeof this._offLoginManager;
